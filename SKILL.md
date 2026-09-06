@@ -1,0 +1,151 @@
+---
+name: hyperf-typephp-aot
+description: Hyperf 框架项目的 TypePHP（AOT 静态编译）适配规范与迁移手册。触发场景：Hyperf 项目接入 TypePHP/tpc 编译、编写需 AOT 兼容的 Hyperf/PHP 代码、配置 typephp.yml、排查 AOT 编译或运行报错、Hyperf 项目闭源分发打包。
+---
+
+# Hyperf + TypePHP AOT 适配规范
+
+> 沉淀自 keying_api（Hyperf 3.2）全量编译实战（项目案例见 docs/keying-api-case.md）。
+> 环境基线：TypePHP ≥ v0.6.8、PHP ≥ 8.4、PHPX ≥ 2.6.11。**低于此版本先升级**——大量编译器 bug 已修复，旧版本适配成本高得多。
+> 本仓库根目录附参考实现模板：`build-dist.sh`（编译+组包一键脚本）、`typephp.yml`。
+
+## 一、代码红线（Zend 合法但 TypePHP 拒绝或语义不一致）
+
+日常写 Hyperf 代码就按这些写；迁移旧项目时先逐条排查。**最准的扫描器是编译器本身**——先跑一次编译，按报错逐条处理，人工 grep 只做补充。
+
+1. **变量类型不可变**：参数声明 `array` 后不能再赋对象。
+   `$update = collect($update);` ❌ → 换新变量 `$rows = collect($update);` ✅
+2. **实参个数必须等于形参个数**：Zend 静默忽略多余实参，TypePHP 直接报 `expects exactly N arguments, M given`。重点查「给无参方法传参」的调用点。
+3. **switch 每个 case 必须显式终止**（return/break/continue/exit/throw），不允许落到底自然结束。
+4. **父子类禁止同名属性（属性遮蔽），与可见性无关**（PHP 允许父 private + 子同名重新声明，TypePHP 一律拒绝）。vendor 继承链踩中（如 symfony `Command::private $name` vs Hyperf `Command::protected ?string $name`）则该链整链放弃编译，对应类进 ignore。
+5. **避免 `func_get_args()/func_num_args()`**：编译器按声明签名生成，省略可选参数时返回含默认值（官方定性为有意设计，typephp#43）。需要可变参数一律显式声明 `...$args`。
+6. **其它官方明确禁止**：`$$` 可变变量、`extract`、`Closure::bind/call/bindTo`、闭包引用参数、`declare(strict_types=0)`、对未定义变量 isset、`$array[null]` 键（会被当 `$array[]` 追加）。
+7. **自研框架按「文件是否存在」定位类的逻辑**（如魔术方法 `__get` 按约定类名找文件做隐式注入）：`file_exists` 必须改 `class_exists`——AOT 类无磁盘文件。
+
+## 二、框架机制冲突与标准解法
+
+### 2.1 `#[Inject]` 属性注入 → 代理接管机制（核心）
+
+AOT 类是预声明的 internal class，Hyperf 运行时生成的代理文件永不被加载，`#[Inject]` 属性静默为 null。**不要**改业务代码，标准解法：
+
+1. 编译前 `rm -rf runtime/container && php bin/hyperf.php list`（任意命令即可触发框架引导生成代理类，无需起服）
+2. 扫描 `grep -rlE '^[[:space:]]*#\[Inject' app/ core/ --include='*.php'`（**必须锚定行首**，否则注释里的字样误匹配）
+3. 含 `#[Inject]` 的类：其代理文件 `runtime/container/proxy/*.proxy.php` 进 typephp.yml sources 参与编译，原类进 ignore 防同名冲突；`vendor/hyperf/di/src/Aop/ProxyTrait.php` 和 `PropertyHandlerTrait.php` 常驻 sources（代理类 use 这两个 trait，编译期组合需要源码）
+4. 代理接管的原类**不复制进 dist**（类已被代理版 AOT 预声明，autoload 永不触发）
+
+模板脚本 `build-dist.sh` 已把第 2、3 步做成幂等的 yml 标记区原地重写（`# __PROXY_SOURCES_BEGIN/END__`、`# __PROXY_IGNORE_BEGIN/END__`），新增 `#[Inject]` 类零配置自动接管。
+
+注意：
+- **vendor 里的 `#[Inject]` 不在扫描范围**（如 Qbhy `AuthMiddleware`）→ fork 改掉（改构造函数经 ApplicationContext 解析）或整类 ignore
+- 没有自身 `#[Inject]` 但父类有的类也会生成代理——该子类走直接编译桶即可，父类注入由父类代理构造函数的 `__handlePropertyHandler` 完成
+
+### 2.1.1 `__DIR__` 编译期固化 → 运行期资源用 BASE_PATH
+
+参与编译的代码里 `__DIR__`/`__FILE__` 在编译期被固化为**开发机绝对路径**，分发后指向不存在的位置（宿主机同目录有开发树时完全无感，空环境才暴露）。规则：
+
+- 运行期资源（字体、图片、模板等）一律 `BASE_PATH . '/app/...'` 定位（入口 typephp_main 按 `/proc/self/exe` 真实位置定义 BASE_PATH）
+- 非 PHP 资源不在 ignore 清单、不会自动进 dist——组包脚本必须显式复制（模板 build-dist.sh 有示例：Captcha 的 font/image）
+- 验收手段：**空容器实测**（`docker run -v dist:/app alpine`），宿主机跑通不算数
+- 代理构造函数由框架模板以 `parent::__construct(...func_get_args())` 转发：DI 容器按代理类签名传参，「声明≡实际」闭环下语义恰好正确，全代理层仅此一处 func_get_args，可接受
+
+### 2.2 注解扫描（Scanner）→ dist 副本补丁（3 个，只打分发副本不动开发树）
+
+- 补丁①：AOT 类 `getFileName()` 返回 false，原版 `lastModified(false)` 抛 TypeError → 跳过缓存比对直接收集注解
+- 补丁②：Finder 扫磁盘收集不到无文件的编译类（报 `listener xxx is not defined`）→ `get_declared_classes()` 把预声明 AOT 类补进扫描集
+- 补丁③：ProxyManager 对 AOT 类跳过代理生成
+
+补丁实现见模板 `build-dist.sh` 内嵌 python 段。
+
+### 2.3 AOP 切面注解对 AOT 类不生效
+
+`#[Cacheable]`、`#[ParamFormat]` 这类切面在编译类上不生效（代理无法顶替预声明类）。功能降级但不崩溃；需要切面能力的类放 ignore 走 Zend。
+
+### 2.4 Model / 软删除
+
+**官方已修复**（2026-09-03，master 提交 `d39bd7fd`「preserve dispatch for trait method overrides」+ `59ef0885`「preserve trait metadata for class_uses」，即 typephp#75/#76）。编译器含这两个提交后，`use SoftDeletes` 的 Model 直接写原版即可，软删除与全局作用域在 AOT 下均正常（已实测：删除走 `UPDATE deleted_at`、列表自动过滤软删记录）。
+
+**仅当编译器版本旧于上述提交时**，才需要给 `use SoftDeletes` 的 Model 打下面这套兜底模板（`class_uses_recursive()` 对 AOT 类返回空 → `bootTraits` 漏调 `bootSoftDeletes`；trait 同名方法覆盖父类继承方法丢失 → `destroy()` 变物理删库）：
+
+```php
+use SoftDeletes {
+    // trait 同名方法无法覆盖父类继承方法，起别名保底（typephp#75）
+    performDeleteOnModel as protected softDeletePerformDeleteOnModel;
+}
+
+protected function bootTraits(): void
+{
+    parent::bootTraits();
+    // AOT 下 class_uses_recursive 取不到 trait，显式补调（typephp#76）
+    if (! in_array(SoftDeletes::class, \Hyperf\Support\class_uses_recursive(static::class), true)) {
+        static::bootSoftDeletes();
+    }
+}
+
+protected function performDeleteOnModel()
+{
+    $this->softDeletePerformDeleteOnModel();
+}
+```
+
+### 2.5 hyperf/database 的 func_get_args
+
+`Model::save()` 里 `isDirty()` 无参调用得 `[null]` → 恒 false → **编辑静默无效**。修复已合并 hyperf/hyperf master（PR hyperf/hyperf#7803，trio 改显式 `...$extra`）。**hyperf/database ≥ 3.2.4 含修复后直接用官方包；之前需 fork backport**（composer 以 `dev-分支 as 3.2.3` 别名顶替）。
+
+## 三、typephp.yml 组织规则
+
+- **config/ 永远 ignore + 随包分发**：官方明确配置不支持编译，运行时 include 动态加载
+- **composer `autoload.files` 的函数文件永远 ignore**（重复声明冲突）
+- **vendor 继承链有计划拉进 sources**：AOT 类 extends/implements 的 vendor 符号，把对应 vendor 文件/目录加进 sources 闭合继承链；链上若含 `#[Inject]` 或属性遮蔽等不兼容语法则整链放弃
+- **trait 文件必须随 dist 保留源文件**（即使已编译）：TypePHP 的 trait 只在编译期组合、运行时不注册，Zend 加载的类 `use` 时仍需源文件；已编译的普通类/接口文件则从 dist 剔除（二进制已预声明）
+- 纯开发脚手架（代码生成命令等）编不编译都行，建议 ignore 且不进 dist
+
+## 四、现有项目一次性迁移 Checklist
+
+1. **升级工具链**到基线版本；PHPX 若需自编译，用 `-DCMAKE_CXX_FLAGS=-fpermissive`（ondrej 源 PHP 8.4+ 的 php_hash.h 在 C++ 下 void*→char* 不兼容）
+2. **直接跑一次编译**，编译器报错是最准的扫描器；按报错逐条「改写法」或「进 ignore」
+3. 按第一节红线人工补扫，重点：参数重赋值类型变化、给无参方法传参、switch 无 break
+4. **配置代理接管**（2.1 节）：生成代理 → 扫描 `#[Inject]` → yml 标记区
+5. **vendor 继承链**：业务类继承的 vendor 符号拉进 sources（Model 链：`vendor/hyperf/database/src/Model/` 等），踩雷整链放弃
+6. **Model 层**：所有 `use SoftDeletes` 的 Model 打 2.4 节兜底模板；composer `autoload.files` 函数文件加 ignore
+7. **组包**：参照模板 `build-dist.sh` 的组装段——二进制 + ignore 清单文件 + vendor（剔已编译类、留 trait）+ config + public + .env + typephp-lib（libphp.so/libphpx.so，**全静态模式跳过**）+ php.ini + start.sh，并打 2.2 节三个 dist 补丁
+   - **全静态（--full-static，默认开）**：需宿主 clang + SDK 于 `~/.typephp/phpx{ver}/full-static/sdk`（swoole-cli 构建，musl 静态 libphp.a）；产物零依赖可任意分发。注意 swoole ≥6.2.2 的 `use_shortname` 默认变回 On（PHP_INI_SYSTEM），dist 必须带 `php.ini`（Off）且 start.sh `export PHPRC=$PWD`
+8. **冒烟验证**（必做清单）：
+   - 验证码读写 + 登录拿 JWT（可给登录接口加 `E2E_TEST=true` 环境变量跳过验证码便于 curl 测试）
+   - 列表 / 新增 / **编辑（确认真正落库——func_get_args 曾致编辑静默无效）**
+   - **软删除：必须查库看 `deleted_at` 字段**——「列表里没了」无法区分软删/物理删
+   - 各鉴权接口带 token 访问
+9. 换机器/换二进制部署时**删掉 `runtime/container/` 重建缓存**（AOT 类无文件 mtime，scan.cache 不自动失效）
+
+## 五、组包分发与运维规则
+
+- dist 必带：二进制、`typephp-lib/`（libphp.so + libphpx.so）、start.sh、vendor、config、public、.env、composer.json/lock
+- dist 不带：`runtime/`（框架运行时自建）、代理接管的原类、已编译源码、开发脚手架
+- dist 的 .env 强制 `SERVER_DAEMONIZE=true`；端口走 `HTTP_PORT` 环境变量
+- start.sh 要求：设 `LD_LIBRARY_PATH`；**启动前 shell 层把 stdout/stderr 重定向到 `runtime/logs/stdout.log`**（PHP 层 StdoutLogger 的流在启动早期绑定启动终端的 fd 副本，daemonize 的 fd 1/2 重定向影响不到它，不重定向则守护模式下日志仍打到启动终端、终端关闭后可能写失败）；幂等重启（pid 文件存在且活着 → 先停再起）；**pid 文件缺失但端口被占的兜底**——`lsof -ti:$PORT` 集合中父进程不在集合内的是 master（不能用 PPID=1 判断：WSL/容器孤儿进程被 reparent 到 subreaper），且只认 `comm` 为二进制名的进程防误杀
+- 构建脚本 `rm -rf dist` 前先按旧 pid 停运行中的实例
+
+## 六、排障技巧
+
+- 运行时错误先看 `dist/runtime/logs/`；AOT 编译函数没有 Zend 行号，告警位置会归到调用点行，别被误导
+- 杀进程用 `ss -tlnp | grep <端口>` 拿 pid；`pgrep -f` 会匹配到自身命令行
+- 并行测试：拷 dist 副本到 /tmp，改 `.env` 的 `HTTP_PORT` 即可起第二实例
+- AOT 排障三板斧：① 合成最小复现（/tmp 下 4 文件以内）逐步逼近真实场景；② 手动跑 tpc.php 保留 `build/typephp/` 中间产物，直接读生成的 `.cc` 看是直接调用还是 `callScoped` 动态分派；③ 编译器是 PHP 写的，可临时在 Preprocessor/Translator 里加 `fwrite(STDERR,...)` 观察内部状态（用完即删）
+
+## 七、编译器 bug 台账（速查）
+
+| 问题 | 状态 | 追踪 | 项目侧兜底 |
+|---|---|---|---|
+| trait 嵌套 use 丢命名空间 | ✅ 已修复 | gh-38 / 8d745d89 | 无需 |
+| trait 内 use 二次解析（双前缀） | ✅ 已修复 | 7bdb6dcd | 无需 |
+| 赋值表达式直接当方法接收者 | ✅ 已修复 | gh-41 / 678cc19d | 无需（低版本拆两行） |
+| override 标记依赖预处理顺序 | ✅ 已修复（PR 已合并） | typephp#42 / 8c0d52d3 | 无需 |
+| func_get_args 按声明签名生成 | ⚠️ 官方定性有意设计 | typephp#43；hyperf 侧 hyperf#7803 已合并 | hyperf/database < 3.2.4 用 fork backport |
+| trait 组合的 protected 跨实例调用误判越权 | ✅ 已修复 | gh-67 / 456f1a38 | 无需 |
+| for 循环步进 `+=` 回归 | ✅ 已修复 | typephp#68 | 无需 |
+| trait 方法覆盖父类继承方法丢失 | ✅ 已修复 | typephp#75 / d39bd7fd | 无需（旧版本见 2.4 节模板） |
+| `class_uses_recursive()` 对 AOT 类返回空 | ✅ 已修复（编译期保留 trait 元数据） | typephp#76 / 59ef0885 | 无需（旧版本见 2.4 节模板） |
+| vendor 符号编译期解析 | ❌ 未支持 | — | 手工拉 sources（第三节） |
+
+## 八、预期收益与定位
+
+同机压测（50 次顺序请求取 p50）：编译版与源码版差距约 17%（编译版略慢），瓶颈在编译态↔Zend vendor 跨界调用与 I/O。**TypePHP 对业务项目的核心价值是分发 + 闭源，不是性能**。
