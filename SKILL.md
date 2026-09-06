@@ -5,7 +5,7 @@ description: Hyperf 框架项目的 TypePHP（AOT 静态编译）适配规范与
 
 # Hyperf + TypePHP AOT 适配规范
 
-> 沉淀自 keying_api（Hyperf 3.2）全量编译实战（项目案例见 docs/keying-api-case.md）。
+> 沉淀自 真实生产项目（Hyperf 3.2）全量编译实战（项目案例见 docs/case-study.md）。
 > 环境基线：TypePHP ≥ v0.6.8、PHP ≥ 8.4、PHPX ≥ 2.6.11。**低于此版本先升级**——大量编译器 bug 已修复，旧版本适配成本高得多。
 > 本仓库根目录附参考实现模板：`build-dist.sh`（编译+组包一键脚本）、`typephp.yml`。
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# TypePHP 编译 + 组装可分发目录（keying_api AOT 构建脚本）
+# TypePHP 编译 + 组装可分发目录（Hyperf 项目 AOT 构建脚本模板）
 #
 # 用法：
 #   ./build-dist.sh                  # 默认：全静态编译（--full-static）+ -O2
@@ -26,11 +26,11 @@
 #      # __PROXY_SOURCES_BEGIN/END__ 与 # __PROXY_IGNORE_BEGIN/END__ 标记区
 #      （代理进 sources 参与编译、原类进 ignore 防同名冲突；标记区外手写内容不动，
 #        幂等，可反复执行）
-#   3. tpc.php 全量编译 → build/keying_api（每次全量，无增量缓存）
+#   3. tpc.php 全量编译 → build/$APP_NAME（每次全量，无增量缓存）
 #   4. 组装 build/dist/：二进制 + ignore 清单文件（Zend 运行时加载）+ vendor
 #      （已编译的类/接口剔除、trait 保留）+ .env + 运行时共享库 + start.sh，
 #      并对 dist 副本打 Scanner/ProxyManager 两个 AOT 兼容补丁（不动开发树）
-#   5. 清理编译中间产物（build/typephp、build/keying_api、*.rsp）
+#   5. 清理编译中间产物（build/typephp、build/$APP_NAME、*.rsp）
 #
 # 产物：
 #   build/dist/ 整个目录拷走即可运行（业务源码已编译进二进制，不含 app/core 源文件）：
@@ -48,6 +48,8 @@ cd "$(dirname "$0")"
 START_TS=$(date +%s)   # 构建耗时统计（结尾输出）
 
 DIST=build/dist
+# 二进制名：必须与 typephp.yml 的 output 一致（可用环境变量覆盖）
+APP_NAME="${APP_NAME:-my_app}"
 # 默认全静态编译（--full-static）：二进制内含 PHP 内核（musl 静态链接），
 # 零依赖分发、不再随包复制 typephp-lib。传 --no-full-static 退回动态链接模式
 # （需随包带 typephp-lib 的 libphp.so/libphpx.so，目标机有 glibc 版本要求）。
@@ -131,7 +133,7 @@ rm -rf "$DIST"
 mkdir -p "$DIST"
 
 # 二进制放分发根目录（入口会自动识别同目录布局）
-cp build/keying_api "$DIST/keying_api"
+cp "build/$APP_NAME" "$DIST/$APP_NAME"
 
 # 只复制生成清单中 ignore 的文件（这些由 Zend 运行时加载，必须随包分发）；
 # 已编译进二进制的源码不再复制——ignore 问题全部解决后这里将只剩 vendor
@@ -286,7 +288,7 @@ else
   # master/manager/worker 都监听同一端口，master 的特征是：它的父进程不在这个
   # 端口占用者集合里（worker 的父进程是 manager/master，在集合内）。
   # 不能用 PPID=1 判断——WSL/容器里孤儿进程会被 reparent 到 subreaper（非 1）。
-  # 只认 comm 为 keying_api 的进程，防止误杀占用端口的无关程序。
+  # 只认 comm 为 __APP_NAME__ 的进程，防止误杀占用端口的无关程序。
   PORT=$(sed -n 's/^HTTP_PORT=//p' .env 2>/dev/null); PORT=${PORT:-9501}
   # 只接受纯数字行：精简镜像（如 alpine）的 lsof 不支持 -i 过滤时会输出全量 fd 表，不过滤会误判端口被占
   PIDS=$(lsof -ti:"$PORT" 2>/dev/null | grep -xE '[0-9]+')
@@ -294,7 +296,7 @@ else
   for p in $PIDS; do
     PPID_OF=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
     if ! echo "$PIDS" | grep -qx "$PPID_OF"; then
-      [ "$(ps -o comm= -p "$p" 2>/dev/null)" = "keying_api" ] && ORPHAN_PID=$p
+      [ "$(ps -o comm= -p "$p" 2>/dev/null)" = "__APP_NAME__" ] && ORPHAN_PID=$p
       break
     fi
   done
@@ -310,7 +312,7 @@ else
       kill -9 "$ORPHAN_PID"; sleep 1
     fi
   elif [ -n "$PIDS" ]; then
-    echo "端口 $PORT 被其他程序占用（非 keying_api 实例），请手动处理" >&2
+    echo "端口 $PORT 被其他程序占用（非 __APP_NAME__ 实例），请手动处理" >&2
     exit 1
   fi
 fi
@@ -323,9 +325,9 @@ fi
 DAEMONIZE=$(sed -n 's/^SERVER_DAEMONIZE=//p' .env 2>/dev/null); DAEMONIZE=${DAEMONIZE:-true}
 if [ "$DAEMONIZE" != "true" ]; then
   echo "前台模式运行（Ctrl+C 停止）"
-  exec ./keying_api start
+  exec ./__APP_NAME__ start
 fi
-./keying_api start >> runtime/logs/stdout.log 2>&1
+./__APP_NAME__ start >> runtime/logs/stdout.log 2>&1
 sleep 1
 if [ -f "$PID_FILE" ] && kill -0 "$(cat $PID_FILE)" 2>/dev/null; then
   echo "已启动（pid $(cat $PID_FILE)），日志：runtime/logs/"
@@ -334,11 +336,12 @@ else
   exit 1
 fi
 EOF
+sed -i "s/__APP_NAME__/$APP_NAME/g" "$DIST/start.sh"
 chmod +x "$DIST/start.sh"
 
 # 清理编译中间产物：二进制已复制进 dist，build/typephp 是生成的 C++/目标文件缓存，
 # 编译完成即无用，连同链接响应文件一起删除（下次编译为全量重新编译）
-rm -rf build/typephp build/keying_api build/keying_api.rsp
+rm -rf build/typephp "build/$APP_NAME" "build/$APP_NAME.rsp"
 
 ELAPSED=$(( $(date +%s) - START_TS ))
 echo "==> 完成：$DIST/ （$(du -sh "$DIST" | cut -f1)），耗时 $((ELAPSED / 60))m$((ELAPSED % 60))s"

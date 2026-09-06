@@ -1,8 +1,8 @@
-# keying_api TypePHP（AOT）编译适配台账
+# Hyperf 项目 TypePHP（AOT）编译适配实战案例
 
 > **本文是实战案例**，通用规则见仓库根目录 `SKILL.md`——
 > 代码红线、机制冲突解法、yml 组织规则、迁移 checklist、排障技巧、编译器 bug 台账都在那里。
-> 本文件只记 keying_api 项目自身的适配状态，作为 SKILL.md 各条规则的落地参照。
+> 本文件只记该实战项目自身的适配状态，作为 SKILL.md 各条规则的落地参照。
 
 ## 构建
 

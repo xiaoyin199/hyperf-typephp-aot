@@ -1,9 +1,9 @@
-name: keying-api
+name: my-app
 build-mode: bin
 version: 0.1.0
 
 # 输出与构建参数（命令行传参优先级高于此文件）
-output: build/keying-api
+output: build/my_app
 build-dir: build/typephp
 optimize: 2
 job: 8

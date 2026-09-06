@@ -19,7 +19,7 @@ Hyperf 项目使用 [TypePHP](https://github.com/swoole/typephp)（Swoole 出品
 | `SKILL.md` | 核心规范文档。**可直接作为 AI Agent Skill 使用**（见下文） |
 | `build-dist.sh` | 一键编译组包脚本模板（代理接管、yml 动态重写、组包、补丁全自动） |
 | `typephp.yml` | 编译配置模板（sources/ignore 组织规则见 SKILL.md） |
-| `docs/keying-api-case.md` | 实战案例：keying_api 项目的适配台账与踩坑记录 |
+| `docs/case-study.md` | 实战案例：某生产项目的适配台账与踩坑记录 |
 
 ## 快速上手
 
@@ -27,7 +27,7 @@ Hyperf 项目使用 [TypePHP](https://github.com/swoole/typephp)（Swoole 出品
 
 - TypePHP 编译器与工具链（按其官方文档安装）
 - Hyperf 3.x 项目
-- 全静态编译另需：clang + swoole-cli SDK（构建方法见 `docs/keying-api-case.md`）
+- 全静态编译另需：clang + swoole-cli SDK（构建方法见 `docs/case-study.md`）
 
 步骤（详细版见 SKILL.md 的迁移 checklist）：
 
