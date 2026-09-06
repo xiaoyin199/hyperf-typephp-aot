@@ -2,9 +2,9 @@
 
 Hyperf 项目使用 [TypePHP](https://github.com/swoole/typephp)（Swoole 出品的 PHP AOT 编译器）编译为**原生二进制**的完整适配方案与实战规范。
 
-把 Hyperf 应用编译成一个可执行文件：业务 PHP 代码变成 C++ 再编进二进制，vendor/config 由内置 Zend 运行时动态加载。最终产物拷走即跑，支持**全静态链接**（musl）——目标机器连 PHP 都不用装。
+把 Hyperf 应用编译成单个可执行文件：业务 PHP 代码翻译成 C++ 编入二进制，vendor/config 由内置 Zend 运行时动态加载。产物拷走即跑；开启**全静态链接**（musl）后更是零依赖——目标机器连 PHP 都不用装，Alpine、Debian、任意 glibc 版本通吃。
 
-本仓库是在真实生产项目（收银/零售系统 API，Hyperf 3.2 + PHP 8.4/8.5）上趟出来的全套经验，包含：
+本仓库沉淀自一个真实上线的 Hyperf 3.2 生产项目（PHP 8.4/8.5 双版本工具链验证）的完整适配过程，包含：
 
 - **代码红线清单**——哪些 PHP 写法 TypePHP 编译不了，怎么改（含官方已修/未修 bug 对照）
 - **框架机制冲突的标准解法**——`#[Inject]` 属性注入、`__DIR__` 固化、代理类、Model 继承链等
@@ -53,15 +53,15 @@ cd /path/to/your-hyperf-project
 git clone https://github.com/xiaoyin199/hyperf-typephp-aot.git ~/.agents/skills/hyperf-typephp-aot
 ```
 
-之后让 AI 帮你做 Hyperf 项目的 TypePHP 适配时，它会自动遵循 SKILL.md 里的红线、解法与验收标准（包括"空容器实测才算分发成功"这类硬规矩）。
+之后让 AI 帮你做 Hyperf 项目的 TypePHP 适配时，它会自动遵循 SKILL.md 里的红线、解法与验收标准（包括「空容器实测才算分发成功」这类硬规矩）。
 
 ## 关键经验速览
 
-- `#[Inject]` 属性注入在 AOT 下静默失效 → **代理类参与编译**接管（脚本已自动化）
+- `#[Inject]` 属性注入在 AOT 下静默失效 → **代理类参与编译**接管（脚本已自动化，新增注入类零配置）
 - `__DIR__`/`__FILE__` 在编译期固化为开发机绝对路径 → 运行期资源一律 `BASE_PATH` 定位
 - `func_get_args()` 隐式接参、参数重赋值类型变化、给无参方法传参 → 改写或进 ignore
 - `swoole.use_shortname` 是 PHP_INI_SYSTEM（swoole ≥6.2.2 默认变回 On）→ dist 必须带 `php.ini` + `PHPRC`
-- 分发验收必须**空容器实测**（alpine + 挂载 dist），宿主机自测发现不了路径固化类问题
+- 分发验收必须**空容器实测**（alpine + 挂载 dist）——宿主机自测发现不了路径固化类问题
 
 ## 适用版本
 
