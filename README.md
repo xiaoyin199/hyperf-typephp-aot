@@ -25,7 +25,7 @@ Hyperf 项目使用 [TypePHP](https://github.com/swoole/typephp)（Swoole 出品
 
 前置条件：
 
-- TypePHP 编译器与工具链（按其官方文档安装）
+- TypePHP 编译器与工具链（按其官方文档安装；目录布局见下方「环境与路径规范」）
 - Hyperf 3.x 项目
 - 全静态编译另需：clang + swoole-cli SDK（构建方法见 `docs/case-study.md`）
 
@@ -44,6 +44,133 @@ cd /path/to/your-hyperf-project
 # 4. 产物 build/dist/ 整个目录拷走即可运行
 ./build/dist/start.sh
 ```
+
+## 环境与路径规范
+
+脚本按固定目录布局查找工具链和产物。换机器时保持同样的布局即可，所有路径都可用环境变量覆盖。
+
+### `~/.typephp/` 目录结构
+
+```
+~/.typephp/
+├── bin/
+│   └── g++                          # 编译包装器：-fpermissive + rpath，最终 exec 系统 /usr/bin/g++
+├── lib/conf.d/                      # 预留
+├── php{84,85}/                      # 每个 PHP 版本一份
+│   ├── bin/php                      # 目标版本 PHP CLI
+│   ├── bin/php-config               # 取 include/lib 路径
+│   └── lib/libphp.so -> /usr/lib/libphp8.x.so   # 指向宿主 PHP embed 库（软链，不是副本）
+├── phpx{84,85}/
+│   ├── include/                     # PHPX 头文件
+│   ├── lib/libphpx.so               # 动态 PHPX 运行时（glibc）
+│   ├── src/                         # PHPX 源码（含编译期 misc 生成物）
+│   ├── thirdparty/                  # mpdecimal 等第三方
+│   └── full-static/sdk/             # 全静态 SDK
+│       ├── include/                 # PHP + PHPX + 第三方头文件
+│       ├── lib/libphp.a             # musl 静态 PHP 内核（当前 8.4.27 ZTS）
+│       ├── lib/libphpx.a            # musl 静态 PHPX
+│       ├── lib/musl/crt*.o          # musl 启动文件
+│       ├── manifest.json            # Runtime Layer 来源与版本
+│       └── sdk-manifest.json        # SDK 自身版本
+├── phpx{84,85}.bak-preXXXX/         # 历史备份（升级回滚用）
+└── var/build/
+```
+
+`{ver}` 为 PHP 的 major.minor（`84` / `85`）。根目录可用 `TYPEPHP_HOME` 覆盖，单个路径用
+`PHP_HOME` / `PHPX_HOME` / `PHPX_CC` 覆盖。
+
+### 全静态编译实际读哪些
+
+| 子目录 | 大小 | 全静态是否读取 |
+|---|---|---|
+| `full-static/sdk/` | ≈355M | ✅ 头文件 + `libphp.a` + `libphpx.a` + musl 启动文件 |
+| `src/misc/` | ≈72K | ✅ 运行时胶水源码，直接参与编译 |
+| `include/` | ≈352K | ✅ 缓存/头文件校验 |
+| `lib/`、`thirdparty/`、`src/{core,std,typephp}` | ≈4M | ❌ 动态模式或重建 phpx 才用 |
+| `full-static/sdk.bak-pre*` | ≈350M | ❌ 旧 SDK 备份，确认新版可用后可删 |
+
+即：`phpx{84,85}` 约 800M 里，全静态真正用到的约 356M，另外约 350M 是上一版 SDK 备份。
+
+### 编译器与项目产物
+
+| 路径 | 用途 |
+|---|---|
+| `tpc`（PATH）或 `~/www/typephp/swoole-typephp/bin/tpc.php` | 编译器入口；官方发布包用 PATH 里的 `tpc`，源码安装用 `TPC_BIN` 指向 `tpc.php` |
+| `~/www/typephp/build/` | 工具链持久构建区：`dist/` 归档、`logs/`、Runtime Layer 与 SDK 中间目录；**不要放 `/tmp`** |
+| `<项目>/build/typephp/` | 编译中间产物（排障用） |
+| `<项目>/build/$APP_NAME` | 编译出的二进制，名字必须与 `typephp.yml` 的 `output` 一致 |
+| `<项目>/build/dist/` | 最终分发目录（整个拷走即可运行） |
+
+- **版本选择**：跟随 PATH 中的 `php`（取其 major.minor），切换 PHP 版本（`changephp` / `update-alternatives` / `phpenv`）后直接执行即可，无需改脚本。
+- **模板位置**：`build-dist.sh` 与 `typephp.yml` 放在项目根目录（与 `composer.json` 同级）。
+
+### 能不能直接拷到别的 Linux 服务器？
+
+分三种东西看：
+
+| 拷什么 | 能否直接用 | 说明 |
+|---|---|---|
+| `phpx{ver}/full-static/sdk/` | 可以（linux-x64） | 纯头文件 + musl 静态库 + 启动文件，不依赖目标机 glibc；但仍需目标机有 clang 和完整 TypePHP 工具链才能编译 |
+| 整个 `~/.typephp/` | 仅同发行版/同 ABI 可试 | `php{ver}/lib/libphp.so` 是指向宿主 `/usr/lib/libphp8.x.so` 的软链；`libphpx.so` 依赖宿主 glibc/gmp/mpfr/libstdc++。换发行版或大版本应重建 |
+| 全静态编译产物 `build/dist/` | 可以（linux-x64） | 单二进制 `statically linked`，目标机不需要 PHP、不挑 glibc/musl；必须整个 `dist/` 一起拷（vendor/config/public/.env/php.ini/start.sh） |
+
+> `php{ver}/lib/libphp.so` 是系统包 `libphp8.x-embed` 的软链，不是 TypePHP 的编译产物。
+> 拷软链到别的机器无效；拷实体 `.so` 也仍受宿主 glibc/依赖库/ABI 限制。全静态编译不读它（用 SDK 的 `libphp.a`），只有动态编译才需要。
+
+全静态产物的边界：
+
+- **架构**：当前 SDK 是 `linux-x64`，只能跑 x86_64；arm64/aarch64 需要按同流程重建 SDK。
+- **运行时**：PHP 内核版本由 SDK 决定（当前 8.4.27），与目标机、宿主机的 PHP 版本无关。
+- **验证**：`file build/dist/$APP_NAME` 应为 `statically linked`，`ldd` 应为 `not a dynamic executable`；最终以空 alpine 容器挂载 `dist/` 实跑为准。
+- **动态模式**（`--no-full-static`）不适用：产物依赖目标机的 glibc 和 `typephp-lib`，不能“拷哪都跑”。
+
+## 工具链位置与 `typephp` 命令
+
+把工具链按上面的布局放好就行：PHP 本体放 `~/.typephp/php{ver}/`，自己编译的 PHPX 放
+`~/.typephp/phpx{ver}/`（`include/`、`lib/libphpx.so`、`src/`、`thirdparty/`、`full-static/sdk/`），
+编译包装器放 `~/.typephp/bin/g++`。之后用下面这个函数作为统一入口：
+
+```bash
+# typephp（跟随 changephp 切换的 php 版本，自动选用 ~/.typephp 下对应版本的工具链）
+typephp() {
+  local ver=$(php -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;' 2>/dev/null)
+  if [[ ! -d "$HOME/.typephp/php$ver" ]]; then
+    echo "typephp: 当前 php 是 $ver，但 ~/.typephp/php$ver 工具链未搭建" >&2
+    return 1
+  fi
+  PHP_HOME="$HOME/.typephp/php$ver" \
+  PHPX_HOME="$HOME/.typephp/phpx$ver" \
+  PHPX_CC="$HOME/.typephp/bin/g++" \
+  "$HOME/www/typephp/swoole-typephp/bin/tpc.php" "$@"
+}
+```
+
+原理只有三步：
+
+1. `php -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;'` 取当前 PATH 里 `php` 的 major.minor（如 `85`）；
+2. 拼出 `PHP_HOME=~/.typephp/php85`、`PHPX_HOME=~/.typephp/phpx85`、`PHPX_CC=~/.typephp/bin/g++`；
+3. 带着这三个变量执行 `tpc.php`，参数原样透传。
+
+所以版本完全由“当前 php”决定：`changephp85` 后 `typephp typephp.yml` 走 8.5 工具链，`changephp84` 后走 8.4，
+不需要每次手工导出环境变量。自己编译的 PHP / PHPX 只要放进对应目录，这套命令就能直接用。
+
+### 不想用这套路径？
+
+`typephp()` 只是语法糖，`tpc.php` 真正认的是三个环境变量，用自己的路径等价于：
+
+```bash
+PHP_HOME=/opt/php85 \
+PHPX_HOME=/opt/phpx85 \
+PHPX_CC=/opt/typephp-g++ \
+php /path/to/swoole-typephp/bin/tpc.php project.yml
+```
+
+`build-dist.sh` 内部也做了同样的探测（`PHP_BIN` → 版本 → `PHP_HOME/PHPX_HOME/PHPX_CC`），
+所以 `changephp85 && ./build-dist.sh` 不依赖 `typephp()` 函数；路径不同时用
+`PHP_HOME` / `PHPX_HOME` / `PHPX_CC` / `TPC_BIN` 覆盖即可。
+
+> `typephp()` 定义在 `~/.zshrc` / `~/.bashrc`（`[[ ]]` 语法，需 zsh/bash），只对交互式 shell 生效；
+> 非交互脚本里不会自动加载。
 
 ## 作为 AI Agent Skill 使用
 

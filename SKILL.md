@@ -9,6 +9,110 @@ description: Hyperf 框架项目的 TypePHP（AOT 静态编译）适配规范与
 > 环境基线：TypePHP ≥ v0.6.8、PHP ≥ 8.4、PHPX ≥ 2.6.11。**低于此版本先升级**——大量编译器 bug 已修复，旧版本适配成本高得多。
 > 本仓库根目录附参考实现模板：`build-dist.sh`（编译+组包一键脚本）、`typephp.yml`。
 
+## 零、环境与路径约定（跑脚本前先对齐）
+
+脚本按固定布局查找工具链和产物，换机器时保持同样布局即可；所有路径都可用环境变量覆盖。
+
+### `~/.typephp/` 目录结构
+
+```
+~/.typephp/
+├── bin/g++                          # 编译包装器：-fpermissive + rpath，最终 exec /usr/bin/g++
+├── lib/conf.d/
+├── php{84,85}/
+│   ├── bin/php -> /usr/bin/php8.x   # 目标版本 PHP CLI（软链）
+│   ├── bin/php-config
+│   └── lib/libphp.so -> /usr/lib/libphp8.x.so   # 宿主 PHP embed 库（软链，不是副本）
+├── phpx{84,85}/
+│   ├── include/                     # PHPX 头文件（缓存/头文件校验）
+│   ├── lib/libphpx.so               # 动态运行时（glibc，仅动态模式）
+│   ├── src/misc/                    # 运行时胶水源码，全静态也参与编译
+│   ├── src/{core,std,typephp}/      # 重建 phpx 时用
+│   ├── thirdparty/                  # mpdecimal / opcache
+│   └── full-static/sdk/             # 全静态 SDK
+│       ├── include/                 # PHP + PHPX + 第三方头文件
+│       ├── lib/libphp.a             # musl 静态 PHP 内核（当前 8.4.27 ZTS）
+│       ├── lib/libphpx.a            # musl 静态 PHPX
+│       ├── lib/musl/crt*.o          # musl 启动文件
+│       ├── manifest.json            # Runtime Layer 来源与版本
+│       └── sdk-manifest.json        # SDK 自身版本
+├── phpx{84,85}.bak-preXXXX/         # 历史备份（升级回滚用）
+└── var/build/
+```
+
+### 全静态编译实际读哪些
+
+| 子目录 | 大小 | 全静态是否读取 |
+|---|---|---|
+| `full-static/sdk/` | ≈355M | ✅ 头文件 + `libphp.a` + `libphpx.a` + musl 启动文件 |
+| `src/misc/` | ≈72K | ✅ 运行时胶水源码，直接参与编译 |
+| `include/` | ≈352K | ✅ 缓存/头文件校验 |
+| `lib/`、`thirdparty/`、`src/{core,std,typephp}` | ≈4M | ❌ 动态模式或重建 phpx 才用 |
+| `full-static/sdk.bak-pre*` | ≈350M | ❌ 旧 SDK 备份，确认新版可用后可删 |
+
+即：`phpx{84,85}` 约 800M 里，全静态真正用到的约 356M，另外约 350M 是上一版 SDK 备份。
+
+### 编译器与项目产物
+
+| 路径 | 用途 |
+|---|---|
+| `tpc`（PATH）或 `~/www/typephp/swoole-typephp/bin/tpc.php` | 编译器入口；官方发布包用 PATH 里的 `tpc`，源码安装用 `TPC_BIN` 指向 `tpc.php` |
+| `~/www/typephp/build/` | 工具链持久构建区：`dist/` 归档、`logs/`、Runtime Layer 与 SDK 中间目录；**不要放 `/tmp`** |
+| `<项目>/build/typephp/` | 编译中间产物（排障用） |
+| `<项目>/build/$APP_NAME` | 编译出的二进制，名字必须与 `typephp.yml` 的 `output` 一致 |
+| `<项目>/build/dist/` | 最终分发目录（整个拷走即可运行） |
+
+- **版本选择**：跟随 PATH 中的 `php`（取其 major.minor），切换 PHP 版本（`changephp` / `update-alternatives` / `phpenv`）后直接执行即可，无需改脚本。
+- **模板位置**：`build-dist.sh` 与 `typephp.yml` 放在项目根目录（与 `composer.json` 同级）。
+
+### 能不能直接拷到别的 Linux 服务器？
+
+| 拷什么 | 能否直接用 | 说明 |
+|---|---|---|
+| `phpx{ver}/full-static/sdk/` | 可以（linux-x64） | 纯头文件 + musl 静态库 + 启动文件，不依赖目标机 glibc；但仍需目标机有 clang 和完整 TypePHP 工具链才能编译 |
+| 整个 `~/.typephp/` | 仅同发行版/同 ABI 可试 | `php{ver}/lib/libphp.so` 是指向宿主 `/usr/lib/libphp8.x.so` 的软链；`libphpx.so` 依赖宿主 glibc/gmp/mpfr/libstdc++。换发行版或大版本应重建 |
+| 全静态编译产物 `build/dist/` | 可以（linux-x64） | 单二进制 `statically linked`，目标机不需要 PHP、不挑 glibc/musl；必须整个 `dist/` 一起拷（vendor/config/public/.env/php.ini/start.sh） |
+
+`php{ver}/lib/libphp.so` 是系统包 `libphp8.x-embed` 的软链，不是 TypePHP 的编译产物；拷软链无效，
+拷实体 `.so` 仍受宿主 glibc/依赖库/ABI 限制。全静态编译不读它（用 SDK 的 `libphp.a`），只有动态编译才需要。
+
+全静态产物的边界：架构必须是 x86_64（当前 SDK 为 `linux-x64`）；PHP 内核版本由 SDK 决定（当前 8.4.27）；
+`file` 应显示 `statically linked`、`ldd` 应为 `not a dynamic executable`；最终以空 alpine 容器挂载 `dist/` 实跑为准。
+`--no-full-static` 的动态产物不适用，它依赖目标机 glibc 和 `typephp-lib`。
+
+### `typephp` 函数（交互式统一入口）
+
+工具链按上面的布局放好后，把下面函数写进 `~/.zshrc` / `~/.bashrc`：
+
+```bash
+# typephp（跟随 changephp 切换的 php 版本，自动选用 ~/.typephp 下对应版本的工具链）
+typephp() {
+  local ver=$(php -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;' 2>/dev/null)
+  if [[ ! -d "$HOME/.typephp/php$ver" ]]; then
+    echo "typephp: 当前 php 是 $ver，但 ~/.typephp/php$ver 工具链未搭建" >&2
+    return 1
+  fi
+  PHP_HOME="$HOME/.typephp/php$ver" \
+  PHPX_HOME="$HOME/.typephp/phpx$ver" \
+  PHPX_CC="$HOME/.typephp/bin/g++" \
+  "$HOME/www/typephp/swoole-typephp/bin/tpc.php" "$@"
+}
+```
+
+原理：`php -r` 取当前 PATH 里 php 的 major.minor → 拼出 `PHP_HOME/PHPX_HOME/PHPX_CC` →
+带这三个变量执行 `tpc.php "$@"`。版本完全由当前 php 决定；自己编译的 PHP / PHPX 放进
+`php{ver}/`、`phpx{ver}/` 后即可直接使用。
+
+不想用这套路径也可以，`tpc.php` 只认这三个环境变量，等价于：
+
+```bash
+PHP_HOME=/opt/php85 PHPX_HOME=/opt/phpx85 PHPX_CC=/opt/typephp-g++ \
+php /path/to/swoole-typephp/bin/tpc.php project.yml
+```
+
+注意：函数只对交互式 shell 生效，`[[ ]]` 需 zsh/bash；`build-dist.sh` 不依赖它，内部按
+`PHP_BIN` 做同样的版本探测。
+
 ## 一、代码红线（Zend 合法但 TypePHP 拒绝或语义不一致）
 
 日常写 Hyperf 代码就按这些写；迁移旧项目时先逐条排查。**最准的扫描器是编译器本身**——先跑一次编译，按报错逐条处理，人工 grep 只做补充。
@@ -101,11 +205,15 @@ protected function performDeleteOnModel()
 
 ## 四、现有项目一次性迁移 Checklist
 
-1. **升级工具链**到基线版本；PHPX 若需自编译，用 `-DCMAKE_CXX_FLAGS=-fpermissive`（ondrej 源 PHP 8.4+ 的 php_hash.h 在 C++ 下 void*→char* 不兼容）
+1. **升级工具链**到基线版本，按第零节布局放好（`~/.typephp`、`tpc`）；PHPX 若需自编译，用 `-DCMAKE_CXX_FLAGS=-fpermissive`（ondrej 源 PHP 8.4+ 的 php_hash.h 在 C++ 下 void*→char* 不兼容）
 2. **直接跑一次编译**，编译器报错是最准的扫描器；按报错逐条「改写法」或「进 ignore」
 3. 按第一节红线人工补扫，重点：参数重赋值类型变化、给无参方法传参、switch 无 break
 4. **配置代理接管**（2.1 节）：生成代理 → 扫描 `#[Inject]` → yml 标记区
 5. **vendor 继承链**：业务类继承的 vendor 符号拉进 sources（Model 链：`vendor/hyperf/database/src/Model/` 等），踩雷整链放弃
+   - 若 sources 编译了 `Hyperf\ExceptionHandler\ExceptionHandler`，PHP 8.4.27 运行时会在注册子类时校验父类方法签名；
+     `handle()` 引用的 `Swow\Psr7\Message\ResponsePlusInterface` 必须先注册。可在 sources 最前面加一个最小 PSR-7 接口桩
+     （定义 `Psr\Http\Message\MessageInterface/ResponseInterface/StreamInterface`、`Swow\Psr7\Message\MessagePlusInterface/ResponsePlusInterface`），
+     否则启动报 `Swow\Psr7\Message\ResponsePlusInterface must be registered before Hyperf\ExceptionHandler\ExceptionHandler`。
 6. **Model 层**：所有 `use SoftDeletes` 的 Model 打 2.4 节兜底模板；composer `autoload.files` 函数文件加 ignore
 7. **组包**：参照模板 `build-dist.sh` 的组装段——二进制 + ignore 清单文件 + vendor（剔已编译类、留 trait）+ config + public + .env + typephp-lib（libphp.so/libphpx.so，**全静态模式跳过**）+ php.ini + start.sh，并打 2.2 节三个 dist 补丁
    - **全静态（--full-static，默认开）**：需宿主 clang + SDK 于 `~/.typephp/phpx{ver}/full-static/sdk`（swoole-cli 构建，musl 静态 libphp.a）；产物零依赖可任意分发。注意 swoole ≥6.2.2 的 `use_shortname` 默认变回 On（PHP_INI_SYSTEM），dist 必须带 `php.ini`（Off）且 start.sh `export PHPRC=$PWD`
