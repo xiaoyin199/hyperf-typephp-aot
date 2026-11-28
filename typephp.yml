@@ -69,7 +69,8 @@ sources:
   - ./vendor/hyperf/model-cache/src/Cacheable.php
   - ./vendor/hyperf/model-cache/src/CacheableInterface.php
   - ./vendor/96qbhy/hyperf-auth/src/Authenticatable.php
-# ↓ BEGIN/END 之间由 build-dist.sh 每次编译清空重写，勿手改（#[Inject] 类的代理 + 代理 trait）
+# ↓ BEGIN/END 之间由 build-dist.sh 每次编译清空重写，勿手改
+#   （自动扫描两类代理：#[Inject] 代理 + 含 __proxyCall 的 AOP 切面代理；外加代理 trait）
 # __PROXY_SOURCES_BEGIN__
   - ./runtime/container/proxy/Core_Listener_FailToExecuteCrontabListener.proxy.php
   - ./runtime/container/proxy/Core_Action_AbstractAction.proxy.php

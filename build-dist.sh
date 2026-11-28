@@ -91,6 +91,33 @@ echo "==> 生成 Hyperf 代理类（$PHP_BIN bin/hyperf.php list）"
 rm -rf runtime/container
 "$PHP_BIN" bin/hyperf.php list > /dev/null
 
+# TypePHP AOT 兼容：Hyperf 生成的代理构造函数用 func_get_args() 转发实参，
+# AOT 类是 internal class，动态取参直接抛 "Cannot call func_get_args() dynamically"。
+# 代理构造函数没有声明参数，容器只会传入零个实参，等价改写为显式无参调用。
+find runtime/container/proxy -name '*.proxy.php' -type f -exec \
+  sed -i 's/parent::__construct(\.\.\.func_get_args());/parent::__construct();/' {} +
+
+# 同理，代理里的 compact(['x']) 在 AOT 下会抛 "Cannot call compact() dynamically"，
+# 展开成 ['x' => $x] 显式数组。
+python3 - <<'PYEOF'
+import glob
+import re
+
+pattern = re.compile(r"compact\(\[([^\]]*)\]\)")
+
+
+def expand(match):
+    names = [n.strip().strip("'\"") for n in match.group(1).split(',') if n.strip()]
+    return "[" + ", ".join(f"'{n}' => ${n}" for n in names) + "]"
+
+
+for file in glob.glob('runtime/container/proxy/*.proxy.php'):
+    source = open(file, encoding='utf-8').read()
+    rewritten = pattern.sub(expand, source)
+    if rewritten != source:
+        open(file, 'w', encoding='utf-8').write(rewritten)
+PYEOF
+
 # 动态调整编译清单：扫描 app/core 中含 #[Inject] 的文件，
 # 其代理加入 sources、原文件加入 ignore。原地更新 typephp.yml 的
 # BEGIN/END 标记区（幂等：先清空标记区再写入），标记区以外的手写内容不动。
@@ -112,6 +139,56 @@ while IFS= read -r f; do
 done < <(grep -rlE '^[[:space:]]*#\[Inject' app/ core/ --include='*.php')
 for p in "${PROXY_SOURCES[@]}"; do sed -i "/^# __PROXY_SOURCES_BEGIN__$/a\\  - ./$p" "$YML"; done
 for f in ${PROXY_IGNORES[@]+"${PROXY_IGNORES[@]}"}; do sed -i "/^# __PROXY_IGNORE_BEGIN__$/a\\  - ./$f" "$YML"; done
+
+# AOP 切面代理（#[ParamFormat]、#[Cacheable] 等注解）同样必须参与编译：
+# 代理文件里含 __proxyCall。按代理内的 namespace/class 反查 app|core 原类，
+# 一并纳入上面的标记区（新增注解类零配置自动接管）。
+AOP_SOURCES=()
+AOP_IGNORES=()
+while IFS=$'\t' read -r proxy src; do
+  AOP_SOURCES+=("$proxy")
+  AOP_IGNORES+=("$src")
+done < <("$PHP_BIN" -r '
+foreach (glob("runtime/container/proxy/*.proxy.php") as $file) {
+    $code = file_get_contents($file);
+    if (! str_contains($code, "__proxyCall")) {
+        continue;
+    }
+    if (! preg_match("/^namespace\s+([^;]+);/m", $code, $ns)) {
+        continue;
+    }
+    if (! preg_match("/^(?:abstract\s+|final\s+)?class\s+(\w+)/m", $code, $cl)) {
+        continue;
+    }
+    $fqcn = trim($ns[1]) . "\\" . $cl[1];
+    $src = match (true) {
+        str_starts_with($fqcn, "App\\") => "app/" . str_replace("\\", "/", substr($fqcn, 4)) . ".php",
+        str_starts_with($fqcn, "Core\\") => "core/" . str_replace("\\", "/", substr($fqcn, 5)) . ".php",
+        default => "",
+    };
+    if ($src !== "" && file_exists($src)) {
+        echo $file, "\t", $src, "\n";
+    }
+}
+')
+contains() {
+  local needle="$1"
+  shift
+  for item in "$@"; do
+    [ "$item" = "$needle" ] && return 0
+  done
+  return 1
+}
+for i in "${!AOP_SOURCES[@]}"; do
+  p="${AOP_SOURCES[$i]}"
+  f="${AOP_IGNORES[$i]}"
+  if contains "$p" ${PROXY_SOURCES[@]+"${PROXY_SOURCES[@]}"}; then continue; fi
+  PROXY_SOURCES+=("$p")
+  PROXY_IGNORES+=("$f")
+  echo "    切面代理接管: $f"
+  sed -i "/^# __PROXY_SOURCES_BEGIN__$/a\\  - ./$p" "$YML"
+  sed -i "/^# __PROXY_IGNORE_BEGIN__$/a\\  - ./$f" "$YML"
+done
 
 echo '==> 编译 TypePHP 二进制'
 "$TPC_BIN" "$YML" "${OPT[@]}"
@@ -145,9 +222,8 @@ awk '/^ignore:/{f=1;next} /^[a-zA-Z]/{f=0} f && /^  - \.\//{sub(/^  - \.\//,"");
       for g in ${PROXY_IGNORES[@]+"${PROXY_IGNORES[@]}"}; do
         [ "$f" = "$g" ] && continue 2
       done
-      # 开发期脚手架命令不进 dist：属性遮蔽编不了（台账第 4 条），生产分发也用不到；
-      # 全项目无任何引用（commands.php 为空），缺文件不影响启动
-      [ "$f" = "core/Command/MakeCrudCommand.php" ] && continue
+      # ignore 清单里的文件全部随包复制：scan.cache 中的注解可能在启动时实例化它们
+      # （如 #[Command] 脚手架），缺文件会导致启动直接失败。
       mkdir -p "$DIST/$(dirname "$f")"
       cp "$f" "$DIST/$f"
     done
@@ -160,7 +236,11 @@ cp -r app/Util/Captcha/font app/Util/Captcha/image "$DIST/app/Util/Captcha/"
 # vendor 默认整个运行时加载；sources 里显式拉入编译的 vendor 文件/目录中，
 # 类/接口编译后已预声明为 internal class，可从 dist 副本剔除；
 # 但 trait 只在编译期组合、运行时不注册（官方文档明确），Zend 加载的类 use 时仍需源文件——保留不删
-cp -r vendor public "$DIST/"
+cp -r vendor "$DIST/"
+# public 只带静态资源（downloads/images 等）：attachment 是运行期上传目录
+# （file.php 的 local root），开发机里是真实测试文件，必须排除，避免体积膨胀和数据泄漏。
+mkdir -p "$DIST/public/attachment"
+tar -C public --exclude=attachment -cf - . | tar -C "$DIST/public" -xf -
 awk '/^sources:/{f=1;next} /^[a-zA-Z]/{f=0} f && /^  - \.\/vendor\//{sub(/^  - \.\//,""); print}' "$YML" \
   | while read -r p; do
       if [ -d "$DIST/$p" ]; then
@@ -173,13 +253,34 @@ awk '/^sources:/{f=1;next} /^[a-zA-Z]/{f=0} f && /^  - \.\/vendor\//{sub(/^  - \
       fi
     done
 cp .env composer.json composer.lock "$DIST/"
-# dist 默认守护模式运行（Swoole 自带 daemonize，无需 nohup）；改端口编辑 dist/.env 的 HTTP_PORT
-grep -q '^SERVER_DAEMONIZE=' "$DIST/.env" \
-  && sed -i 's/^SERVER_DAEMONIZE=.*/SERVER_DAEMONIZE=true/' "$DIST/.env" \
-  || echo 'SERVER_DAEMONIZE=true' >> "$DIST/.env"
+# dist 默认守护模式运行（Swoole 自带 daemonize，无需 nohup）；改端口编辑 dist/.env 的 HTTP_PORT。
+# SERVER_DAEMONIZE 同时被 start.sh 和 config/autoload/server.php 读取：
+#   true  = 后台守护，./start.sh 启动后立即返回；
+#   false = 前台运行，Ctrl+C 停止（调试用）。
+# 每次构建重写该行并带上注释，保证部署人员能直接看懂。
+ENV_TMP="$DIST/.env.tmp"
+awk '!/^SERVER_DAEMONIZE=/ && !/^# SERVER_DAEMONIZE:/ && !/^SCAN_CACHEABLE=/' "$DIST/.env" > "$ENV_TMP"
+printf '\n# SERVER_DAEMONIZE: true=后台守护（./start.sh 立即返回）；false=前台（Ctrl+C 停止）\nSERVER_DAEMONIZE=true\n' >> "$ENV_TMP"
+# AOT 类的注解无法在运行时通过反射读取（internal class 没有源文件/attributes），
+# 必须直接反序列化构建期扫描结果，否则 #[ParamFormat]、#[Cacheable] 等 AOP 注解全部失效。
+printf '\n# SCAN_CACHEABLE: AOT 产物必须为 true（依赖随包分发的 runtime/container/scan.cache 里的注解元数据）\nSCAN_CACHEABLE=true\n' >> "$ENV_TMP"
+mv "$ENV_TMP" "$DIST/.env"
 
-# runtime/ 不随包分发：框架首次运行会自动创建（scan.cache/classes.cache/aspects.cache、
-# proxy/、logs/、hyperf.pid 均为运行时产物；已实测无 runtime 目录可正常启动）
+# runtime/ 里的日志、pid、proxy 等运行期产物不随包分发；唯独 scan.cache 必须带上：
+# AOT 类是 internal class，运行时反射不到注解，只能靠这份构建期扫描结果还原
+# AnnotationCollector/AspectCollector（配合上面的 SCAN_CACHEABLE=true）。
+mkdir -p "$DIST/runtime/container"
+cp runtime/container/scan.cache "$DIST/runtime/container/scan.cache"
+# 缓存里 [1] 代理文件映射、[2] 切面代理映射都是构建机的绝对路径，分发后无意义
+# （AOT 类启动即已声明，不会走 autoload；Scanner 反序列化只读 [0] 注解数据）。
+# 清空后包可拷到任意路径运行，不携带构建机路径。
+"$PHP_BIN" -r '
+$f = $argv[1];
+$c = unserialize(file_get_contents($f));
+$c[1] = [];
+$c[2] = [];
+file_put_contents($f, serialize($c));
+' "$DIST/runtime/container/scan.cache"
 
 # TypePHP 嵌入式运行时依赖的共享库（换机器部署必须带上；跟随上面探测到的工具链版本）
 # 全静态模式下二进制已自包含，跳过（省 ~100M 包体）
@@ -317,11 +418,12 @@ else
   fi
 fi
 
-# 按 .env 的 SERVER_DAEMONIZE 决定启动方式：
+# 按 .env 的 SERVER_DAEMONIZE 决定启动方式（只读 dist/.env，不接受同名 shell 环境变量覆盖）：
 # - true（守护）：stdout/stderr 必须在启动前由 shell 重定向到文件——PHP 层 StdoutLogger
 #   的流在进程启动早期就绑定启动终端的 fd 副本，Swoole daemonize 只重定向 fd 1/2
 #   影响不到它；不重定向则守护模式下日志照样打到启动终端，终端关闭后还可能写失败。
 # - false（前台）：直接输出到终端，Ctrl+C 停止（exec 让信号直达服务进程）。
+# 值只认字面量 true/false：写成 1 时本脚本按前台处理，而 Hyperf env() 会当成 true，二者会不一致。
 DAEMONIZE=$(sed -n 's/^SERVER_DAEMONIZE=//p' .env 2>/dev/null); DAEMONIZE=${DAEMONIZE:-true}
 if [ "$DAEMONIZE" != "true" ]; then
   echo "前台模式运行（Ctrl+C 停止）"

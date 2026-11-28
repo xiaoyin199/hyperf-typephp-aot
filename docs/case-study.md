@@ -14,6 +14,38 @@
 - 代码需兼容 PHP 8.5：8.5 起 `imagedestroy()` 标记废弃（8.0 起即空操作），已清理（ClickCaptcha、WordFile 共 5 处）
 - 网络注意：本机到 api.github.com 有 HTTP/2 断流，composer 下载 zipball 会失败；用 `curl --http1.1` 手动下载 zipball 解到 vendor 即可（lock 会先更新成功）
 
+## scan.cache 必须随包分发（2026-11-28 实测纠正）
+
+- **结论**：AOT dist 的 `runtime/container/scan.cache` 不是普通缓存，是注解元数据，必须与二进制配套分发；
+  `classes.cache`/`aspects.cache`/`proxy/` 才是可丢弃、能正确重建的运行时产物
+- **实测**：移走 scan.cache 重启 → 自动重建四类缓存看似正常，但 `POST 登录 -d '{}'` 返回
+  `500 preg_match(): Argument #2 ($subject) must be of type string, null given`（`#[ParamFormat]` 元数据丢失）；
+  放回构建期生成的 scan.cache → 恢复正常的 `2003 缺少参数:token`
+- **机理**：AOT 类是 internal class，`getAttributes()` 为空，运行时重建的扫描缓存缺注解——不报错，
+  切面静默失效（参数不校验、Cacheable 不缓存）。Zend 源码模式才是「删了重扫即可」
+- **正确来源**：构建期第 1 步 `php bin/hyperf.php list` 的 Zend 引导扫描（能读到源文件 attributes）；
+  不能用 AOT 二进制启动预热生成（同样是残缺缓存）
+- **分发处理**：缓存 [1] 代理文件映射、[2] 切面代理映射含构建机绝对路径，随包前清空（运行时用不到）；
+  旧注释「已实测无 runtime 目录可正常启动」只验证了能启动 + 无必填参数的列表接口，没覆盖 AOP 场景，结论作废
+- build-dist.sh 已加复制段（清空路径映射后写入 `dist/runtime/container/scan.cache`）
+
+### 新编译器（2026-11-27 master d8a6442e）问题复核
+
+两个真实回归 + 一个误判（2026-11-28 在 keying_api 逐项复核）：
+
+1. **MINIT 签名类型提前解析（真回归）**：启动报 `Swow\Psr7\Message\ResponsePlusInterface must be registered before Hyperf\ExceptionHandler\ExceptionHandler`（`zend_inheritance.c:275`，lookup_class_ex 非激活态）。已用 `aot/psr7_stub.php` 同名空接口桩绕过（ytrs_api 同源方案；去掉桩重编可稳定复现 fatal）；真实接口因 `toString(bool $withoutBody = false)` 触发编译器「转换方法必须无参」断言无法直接编译。可提官方。
+2. **`static::method()` 生成弃用 callable（真回归）**：模型 boot 报 `Callables of the form ["App\Model\X", "App\Model\X::cacheMutatedAttributes"] are deprecated`（触发位置 `vendor/hyperf/database/src/Model/Concerns/HasAttributes.php:709`，被 ErrorExceptionHandler 转成 500）——新编译器把 `static::cacheMutatedAttributes($class)` 编成了 `[class, "Class::method"]` callable。
+   业务兜底：应用基础 Model 覆写 `getMutatedAttributes()`（与 ytrs_api 相同，直接读静态缓存），keying_api 实测登录 + user/product/order/member/role 列表全 200、日志 deprecated=0。仍建议提官方。
+3. **“ParamFormat 注解元数据仍丢失”是误判（非编译器问题）**：keying_api 的 `typephp.yml` 里 22 个含 `__proxyCall` 的 AOP 代理全部没进 sources（旧 `build-dist.sh` 只扫 `#[Inject]`），dist `.env` 也没设 `SCAN_CACHEABLE=true`；补齐后空 body 登录恢复 `2003 缺少参数:token`，业务接口正常。
+   说明 scan.cache 机制没问题，根因是“切面代理没编译 + 缓存没启用”。
+
+结论：当前 master 产物可用，但落地必须四件套齐全：
+(a) AOP 代理参与编译（`build-dist.sh` 自动扫描 `__proxyCall`）；
+(b) `scan.cache` 随包 + `SCAN_CACHEABLE=true`；
+(c) Model 覆写 `getMutatedAttributes()` 规避 #2；
+(d) `psr7_stub` 规避 #1。
+(a)(b) 是构建/配置问题，(c)(d) 可提官方修。
+
 ## 全静态编译（--full-static，2026-09-04 打通）
 
 - 用法：`./build-dist.sh --full-static -O2`，产物二进制 `statically linked`（`ldd` 报 not a dynamic executable），零依赖可分发到任意 Linux x64
@@ -36,6 +68,7 @@
 ## 代理接管（#[Inject]）现状
 
 - 13 个含 `#[Inject]` 的文件由 build-dist.sh 动态清单自动接管（代理进 sources、原类进 ignore、不进 dist）
+- AOP 切面代理（代理文件含 `__proxyCall`）由同一脚本自动扫描接管：keying_api 22 个、ytrs_api 18 个，不再手写 `typephp.yml`；漏掉它们会让 `#[ParamFormat]`/`#[Cacheable]` 静默失效（踩坑见上一节第 3 条）
 - `core/Common/Redis.php`、`app/Service/UserService.php` 刻意保留构造函数注入写法（无 `#[Inject]`）直接编译，作为「按是否生成代理自动分桶」的长期对照组——两种写法可共存
 - vendor 的 `#[Inject]`：Qbhy `AuthMiddleware` 已在自有 fork（github.com/xiaoyin199/hyperf-auth）改为构造函数经 ApplicationContext 解析
 

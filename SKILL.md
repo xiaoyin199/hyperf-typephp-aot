@@ -150,7 +150,7 @@ AOT 类是预声明的 internal class，Hyperf 运行时生成的代理文件永
 - 运行期资源（字体、图片、模板等）一律 `BASE_PATH . '/app/...'` 定位（入口 typephp_main 按 `/proc/self/exe` 真实位置定义 BASE_PATH）
 - 非 PHP 资源不在 ignore 清单、不会自动进 dist——组包脚本必须显式复制（模板 build-dist.sh 有示例：Captcha 的 font/image）
 - 验收手段：**空容器实测**（`docker run -v dist:/app alpine`），宿主机跑通不算数
-- 代理构造函数由框架模板以 `parent::__construct(...func_get_args())` 转发：DI 容器按代理类签名传参，「声明≡实际」闭环下语义恰好正确，全代理层仅此一处 func_get_args，可接受
+- 代理构造函数由框架模板以 `parent::__construct(...func_get_args())` 转发，AOT 下会抛 `Cannot call func_get_args() dynamically`；代理构造函数没有声明参数、容器只传零个实参，构建脚本统一改写为 `parent::__construct()`。代理里的 `compact(['x'])` 同理会抛 `Cannot call compact() dynamically`，构建脚本展开成 `['x' => $x]`
 
 ### 2.2 注解扫描（Scanner）→ dist 副本补丁（3 个，只打分发副本不动开发树）
 
@@ -158,11 +158,28 @@ AOT 类是预声明的 internal class，Hyperf 运行时生成的代理文件永
 - 补丁②：Finder 扫磁盘收集不到无文件的编译类（报 `listener xxx is not defined`）→ `get_declared_classes()` 把预声明 AOT 类补进扫描集
 - 补丁③：ProxyManager 对 AOT 类跳过代理生成
 
+**补丁②不足以救注解**：AOT 类是 internal class，`ReflectionClass::getAttributes()` 读不到源文件里的 attributes，`#[Cacheable]`/`#[ParamFormat]`/`#[Command]` 等注解仍然全部丢失。生产解法是走 Hyperf 自带的注解缓存：
+
+- 构建期 `php bin/hyperf.php list` 生成的 `runtime/container/scan.cache` **随包分发**到 `dist/runtime/container/scan.cache`
+- dist 的 `.env` 设 `SCAN_CACHEABLE=true`（`config/config.php` 的 `scan_cacheable` 读它），启动时直接反序列化注解收集器
+- 缓存里的 [1] 代理文件映射、[2] 切面代理映射含构建机绝对路径，分发前清空（AOT 类启动即已声明，不会走 autoload）
+- **scan.cache 中带注解、启动时会被实例化的类必须存在于 dist**：`ignore` 清单文件全部随包复制，不能因为"生产用不到"省略（如带 `#[Command]` 的脚手架命令，缺文件会让启动报 `Class not found`）
+- **不要把它当普通缓存删掉验证**：删后确实会自动重建，但 AOT 类 `getAttributes()` 为空，重建出来的是缺注解的残缺缓存；表现为 `#[ParamFormat]` 不校验、`#[Cacheable]` 不缓存、接口直接 500，而不是启动报错。源码（Zend）模式下才是"删了重扫即可"
+
 补丁实现见模板 `build-dist.sh` 内嵌 python 段。
 
 ### 2.3 AOP 切面注解对 AOT 类不生效
 
-`#[Cacheable]`、`#[ParamFormat]` 这类切面在编译类上不生效（代理无法顶替预声明类）。功能降级但不崩溃；需要切面能力的类放 ignore 走 Zend。
+`#[Cacheable]`、`#[ParamFormat]` 这类切面默认在编译类上**静默失效**（不报编译错误）：参数校验不执行、缓存不写、业务可能直接 500。必须两步同时做，缺一不可：
+
+1. **切面代理参与编译**：`runtime/container/proxy/*.proxy.php` 中含 `__proxyCall` 的代理进 sources、原类进 ignore 防同名冲突。`build-dist.sh` 已自动扫描这类代理，与 `#[Inject]` 代理共用同一标记区，新增注解类零配置接管
+2. **注解元数据进运行时**：按 2.2 节随包分发 `scan.cache` + `SCAN_CACHEABLE=true`
+
+注意：`SCAN_CACHEABLE=true` 时运行期不会再生成代理（ProxyManager 不执行），所以第 1 步不可省；反之只编译代理、不带注解缓存，代理里 `handleAround` 匹配不到切面，仍然退化成直接执行原方法。
+
+验收：
+- 参数必填校验：带 `#[ParamFormat]` 的接口传 `{}` 应返回业务错误（如 `缺少参数:xxx`），不是 500
+- 缓存切面：调用后 redis 出现 `c:方法名:*` 键
 
 ### 2.4 Model / 软删除
 
@@ -226,8 +243,10 @@ protected function performDeleteOnModel()
 
 ## 五、组包分发与运维规则
 
-- dist 必带：二进制、`typephp-lib/`（libphp.so + libphpx.so）、start.sh、vendor、config、public、.env、composer.json/lock
-- dist 不带：`runtime/`（框架运行时自建）、代理接管的原类、已编译源码、开发脚手架
+- dist 必带：二进制、`typephp-lib/`（libphp.so + libphpx.so）、start.sh、vendor、config、public 静态资源、.env、composer.json/lock
+- **public 下的运行期上传目录（如 `attachment/`）不随包**：只建空目录，上传文件是环境数据，带上会体积膨胀并泄漏开发/测试文件
+- dist 不带：`runtime/` 下的日志/pid/proxy/classes.cache（框架运行时自建）、代理接管的原类、已编译源码
+- **例外**：`runtime/container/scan.cache` 必须随包带上（AOT 类运行时反射不到注解，靠它还原 `AnnotationCollector`，见 2.2 节）；dist 里 `SCAN_CACHEABLE=true`
 - dist 的 .env 强制 `SERVER_DAEMONIZE=true`；端口走 `HTTP_PORT` 环境变量
 - start.sh 要求：设 `LD_LIBRARY_PATH`；**启动前 shell 层把 stdout/stderr 重定向到 `runtime/logs/stdout.log`**（PHP 层 StdoutLogger 的流在启动早期绑定启动终端的 fd 副本，daemonize 的 fd 1/2 重定向影响不到它，不重定向则守护模式下日志仍打到启动终端、终端关闭后可能写失败）；幂等重启（pid 文件存在且活着 → 先停再起）；**pid 文件缺失但端口被占的兜底**——`lsof -ti:$PORT` 集合中父进程不在集合内的是 master（不能用 PPID=1 判断：WSL/容器孤儿进程被 reparent 到 subreaper），且只认 `comm` 为二进制名的进程防误杀
 - 构建脚本 `rm -rf dist` 前先按旧 pid 停运行中的实例
