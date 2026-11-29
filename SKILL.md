@@ -122,9 +122,10 @@ php /path/to/swoole-typephp/bin/tpc.php project.yml
 2. **实参个数必须等于形参个数**：Zend 静默忽略多余实参，TypePHP 直接报 `expects exactly N arguments, M given`。重点查「给无参方法传参」的调用点。
 3. **switch 每个 case 必须显式终止**（return/break/continue/exit/throw），不允许落到底自然结束。
 4. **父子类禁止同名属性（属性遮蔽），与可见性无关**（PHP 允许父 private + 子同名重新声明，TypePHP 一律拒绝）。vendor 继承链踩中（如 symfony `Command::private $name` vs Hyperf `Command::protected ?string $name`）则该链整链放弃编译，对应类进 ignore。
-5. **避免 `func_get_args()/func_num_args()`**：编译器按声明签名生成，省略可选参数时返回含默认值（官方定性为有意设计，typephp#43）。需要可变参数一律显式声明 `...$args`。
-6. **其它官方明确禁止**：`$$` 可变变量、`extract`、`Closure::bind/call/bindTo`、闭包引用参数、`declare(strict_types=0)`、对未定义变量 isset、`$array[null]` 键（会被当 `$array[]` 追加）。
-7. **自研框架按「文件是否存在」定位类的逻辑**（如魔术方法 `__get` 按约定类名找文件做隐式注入）：`file_exists` 必须改 `class_exists`——AOT 类无磁盘文件。
+5. **避免 `func_get_args()/func_num_args()` 做参数探测**：typephp#43 只修了 C++ 编译失败（`10ecb944`），语义仍是「按声明参数槽位（含默认值）计数」，官方定性为有意设计；省略可选参数时返回 `[null]`/声明个数，不是 Zend 的实际传参。需要可变参数一律显式 `...$args`；Hyperf Model 的 `isDirty/isClean/wasChanged` 用 hyperf#7803/fork 的显式 `...$extra`，不要改回去。
+6. **保留关键词方法**：`toInt/toFloat/toString/toBool/toArray` 只允许 `public`、非 static、无参数、返回类型精确匹配；带参数会直接报 `Conversion method ... must not accept arguments`（typephp#192 **官方 closed as not planned**，当前版本仍未放开）。需要参数就改名（`toText()/render()/describe()`）。`toAny/toRef/toObject/instanceOf/toStdList/toStdDict/toStream/toBigInt/toBigFloat/toDecimal` 普通类禁止声明。
+7. **其它官方明确禁止**：`$$` 可变变量、`extract`、`Closure::bind/call/bindTo`、闭包/箭头函数按引用返回、`declare(strict_types=0)`、对未定义变量 isset、`$array[null]` 键（会被当 `$array[]` 追加）。
+8. **自研框架按「文件是否存在」定位类的逻辑**（如魔术方法 `__get` 按约定类名找文件做隐式注入）：`file_exists` 必须改 `class_exists`——AOT 类无磁盘文件。
 
 ## 二、框架机制冲突与标准解法
 
@@ -210,8 +211,24 @@ protected function performDeleteOnModel()
 
 ### 2.5 hyperf/database 的 func_get_args
 
-`Model::save()` 里 `isDirty()` 无参调用得 `[null]` → 恒 false → **编辑静默无效**。修复已合并 hyperf/hyperf master（PR hyperf/hyperf#7803，trio 改显式 `...$extra`）。**hyperf/database ≥ 3.2.4 含修复后直接用官方包；之前需 fork backport**（composer 以 `dev-分支 as 3.2.3` 别名顶替）。
+`Model::save()` 里 `isDirty()` 无参调用得 `[null]` → 恒 false → **编辑静默无效**。修复已合并 hyperf/hyperf master（PR hyperf/hyperf#7803，`isDirty/isClean/wasChanged` 改显式 `...$extra`）。**hyperf/database ≥ 3.2.4 只覆盖这三个方法**。
 
+如果 `typephp.yml` 的 sources 还列了 Model 链其它文件，同款隐式接参有 13 处，必须一并 fork 适配（否则 `only('a','b')`、`addHidden('a','b')`、`destroy(1,2)` 这类多参写法在 AOT 下只剩第一个参数）：
+
+| 文件 | 方法 |
+|---|---|
+| `Model` | `all` `with` `load` `loadMissing` `loadCount` `destroy` `fresh` |
+| `HasAttributes` | `only` `syncOriginalAttributes` `append`（+ `isDirty/isClean/wasChanged`） |
+| `HasEvents` | `addEvents` |
+| `HidesAttributes` | `addHidden` `addVisible` |
+
+改法固定：首参加 `...$extra`，把 `func_get_args()` 换成 `[$x, ...$extra]`，并保留原有 `is_array($x) ? $x : ...` 分支语义；可空首参（如 `addHidden($attributes = null)`）用 `is_null($x) && $extra === [] ? [] : [$x, ...$extra]`。
+
+自检命令（编译源里应为 0 处）：
+
+```bash
+grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Model
+```
 ## 三、typephp.yml 组织规则
 
 - **config/ 永远 ignore + 随包分发**：官方明确配置不支持编译，运行时 include 动态加载
@@ -239,11 +256,12 @@ protected function performDeleteOnModel()
    - 列表 / 新增 / **编辑（确认真正落库——func_get_args 曾致编辑静默无效）**
    - **软删除：必须查库看 `deleted_at` 字段**——「列表里没了」无法区分软删/物理删
    - 各鉴权接口带 token 访问
-9. 换机器/换二进制部署时**删掉 `runtime/container/` 重建缓存**（AOT 类无文件 mtime，scan.cache 不自动失效）
+9. 换机器/换二进制部署时 `scan.cache` 必须与新二进制**配套更换**（构建期 Zend 扫描产物随包分发）；`classes.cache`/`aspects.cache`/`proxy/` 可删，框架会从 scan.cache 重建。**绝不能删 scan.cache 让它自己重建**——AOT 类反射不到注解，重建出来是缺注解的残缺缓存，AOP 静默失效（见 2.2 节）
 
 ## 五、组包分发与运维规则
 
-- dist 必带：二进制、`typephp-lib/`（libphp.so + libphpx.so）、start.sh、vendor、config、public 静态资源、.env、composer.json/lock
+- dist 必带：二进制、`typephp-lib/`（动态模式）、start.sh、config、public 静态资源、.env、composer.json/lock（Hyperf `Composer::getLockContent()` 启动时读 lock 的 extra）、`runtime/container/scan.cache`
+- 普通包额外带 vendor；`--embed` 包 vendor/app/core 的 PHP 已在二进制里，不再复制，只保留 `config/`、验证码字体底图（GD 需要真实路径）、`public/`、`.env`、composer.json/lock、scan.cache（实测 64 个文件，367M）
 - **public 下的运行期上传目录（如 `attachment/`）不随包**：只建空目录，上传文件是环境数据，带上会体积膨胀并泄漏开发/测试文件
 - dist 不带：`runtime/` 下的日志/pid/proxy/classes.cache（框架运行时自建）、代理接管的原类、已编译源码
 - **例外**：`runtime/container/scan.cache` 必须随包带上（AOT 类运行时反射不到注解，靠它还原 `AnnotationCollector`，见 2.2 节）；dist 里 `SCAN_CACHEABLE=true`
@@ -251,11 +269,20 @@ protected function performDeleteOnModel()
 - start.sh 要求：设 `LD_LIBRARY_PATH`；**启动前 shell 层把 stdout/stderr 重定向到 `runtime/logs/stdout.log`**（PHP 层 StdoutLogger 的流在启动早期绑定启动终端的 fd 副本，daemonize 的 fd 1/2 重定向影响不到它，不重定向则守护模式下日志仍打到启动终端、终端关闭后可能写失败）；幂等重启（pid 文件存在且活着 → 先停再起）；**pid 文件缺失但端口被占的兜底**——`lsof -ti:$PORT` 集合中父进程不在集合内的是 master（不能用 PPID=1 判断：WSL/容器孤儿进程被 reparent 到 subreaper），且只认 `comm` 为二进制名的进程防误杀
 - 构建脚本 `rm -rf dist` 前先按旧 pid 停运行中的实例
 
+### 5.1 `embedded-files`（单文件分发）现状
+
+- 编译器侧已支持 `embedded-files`：把 vendor/资源原样归档，未 AOT 的 PHP 生成 OPcache opcode；运行时按**构建期绝对路径**查表（`__DIR__` 编译期常量正好命中），二进制可换目录运行。
+- Hyperf 项目不能“所有文件一个二进制”：`config/autoload` 由 Symfony Finder 遍历目录、验证码底图/字体走 GD `realpath`、`public` 静态资源与 `.env`/上传目录必须真实可写，这些只能留在磁盘。可嵌入的是 `vendor` + 未编译的 `app/core`（保证 Composer classmap 的构建期路径能命中）；嵌入后 dist 不再复制 app/core 的 PHP，只留验证码字体/底图。
+- **上游缺陷与本地补丁（typephp issue #200，2026-11）**：`EmbeddedOpcodeGenerator` 生成 opcode 时把所有内置函数写进 `disable_functions`，OPcache 优化器因此无法把 `compact()/extract()/get_defined_vars()/func_get_args()` 标记为 `ZEND_FUNC_INDIRECT_VAR_ACCESS`，对应 CV 被当死变量消除；运行时 `compact()` 读到空符号表，报 `Undefined variable`。
+  - 最小复现：`function f(string $v): array { $type = $v; return compact('type'); }` 放进 `embedded-files` → `[]` + 警告；同函数放 `sources` 走 AOT 正常。
+  - 项目表现：Hyperf 登录链路 `vendor/hyperf/database/src/Query/Builder.php:734` 必现，接口 500。
+  - 本地补丁：`patches/typephp-embedded-indirect-vars.patch`，把这 7 个函数从编译期 `disable_functions` 排除（它们都没有 frameless handler 元数据，不会重新引入进程相关索引），并加一条 phpunit 断言。应用到 typephp 源码后 `build-dist.sh --embed` 用 marker `TYPEPHP_EMBED_KEEP_INDIRECT_VARS` 自动校验；源码升级后补丁丢失会直接报错。已验证：最小复现、真实登录、`project/list`、拷贝到别的目录 + 新端口启动均正常。
+
 ## 六、排障技巧
 
 - 运行时错误先看 `dist/runtime/logs/`；AOT 编译函数没有 Zend 行号，告警位置会归到调用点行，别被误导
 - 杀进程用 `ss -tlnp | grep <端口>` 拿 pid；`pgrep -f` 会匹配到自身命令行
-- 并行测试：拷 dist 副本到 /tmp，改 `.env` 的 `HTTP_PORT` 即可起第二实例
+- 并行测试：拷 dist 副本到 /tmp，改 `.env` 的 `HTTP_PORT` 即可起第二实例；start.sh 校验 pid 文件里的进程 exe 是否指向当前目录，拷包自带旧 pid 不会误杀原实例，未改端口会直接报占用退出
 - AOT 排障三板斧：① 合成最小复现（/tmp 下 4 文件以内）逐步逼近真实场景；② 手动跑 tpc.php 保留 `build/typephp/` 中间产物，直接读生成的 `.cc` 看是直接调用还是 `callScoped` 动态分派；③ 编译器是 PHP 写的，可临时在 Preprocessor/Translator 里加 `fwrite(STDERR,...)` 观察内部状态（用完即删）
 
 ## 七、编译器 bug 台账（速查）
@@ -266,12 +293,14 @@ protected function performDeleteOnModel()
 | trait 内 use 二次解析（双前缀） | ✅ 已修复 | 7bdb6dcd | 无需 |
 | 赋值表达式直接当方法接收者 | ✅ 已修复 | gh-41 / 678cc19d | 无需（低版本拆两行） |
 | override 标记依赖预处理顺序 | ✅ 已修复（PR 已合并） | typephp#42 / 8c0d52d3 | 无需 |
-| func_get_args 按声明签名生成 | ⚠️ 官方定性有意设计 | typephp#43；hyperf 侧 hyperf#7803 已合并 | hyperf/database < 3.2.4 用 fork backport |
+| `func_get_args/func_num_args` 省略可选参数 | ⚠️ 官方有意设计（仅修 C++ 编译，语义不改） | typephp#43 / `10ecb944` | 显式 `...$args`；Hyperf Model 用 hyperf#7803/fork |
+| `toString()` 等保留方法带参数 | ❌ 官方 not planned | typephp#192 | 无参数精确签名；需要参数改名 |
 | trait 组合的 protected 跨实例调用误判越权 | ✅ 已修复 | gh-67 / 456f1a38 | 无需 |
 | for 循环步进 `+=` 回归 | ✅ 已修复 | typephp#68 | 无需 |
 | trait 方法覆盖父类继承方法丢失 | ✅ 已修复 | typephp#75 / d39bd7fd | 无需（旧版本见 2.4 节模板） |
 | `class_uses_recursive()` 对 AOT 类返回空 | ✅ 已修复（编译期保留 trait 元数据） | typephp#76 / 59ef0885 | 无需（旧版本见 2.4 节模板） |
 | vendor 符号编译期解析 | ❌ 未支持 | — | 手工拉 sources（第三节） |
+| `embedded-files` 下 `compact/extract/get_defined_vars` 丢 CV | 🩹 本地补丁 | typephp#200 | 打 `patches/typephp-embedded-indirect-vars.patch`；见 5.1 节 |
 
 ## 八、预期收益与定位
 

@@ -8,7 +8,8 @@
 #   ./build-dist.sh -O3 --lto        # 最高优化 + 链接时优化（LTO，编译慢、产物最快）
 #   ./build-dist.sh --debug          # debug 模式（关优化、带调试符号）
 #   ./build-dist.sh --no-full-static # 退回动态链接模式（需随包带 typephp-lib）
-#   除 --no-full-static 外，所有参数原样透传给 tpc.php
+#   ./build-dist.sh --embed          # 把 vendor/app/core 嵌入二进制（dist 不再带 vendor）
+#   除 --no-full-static / --embed 外，所有参数原样透传给 tpc.php
 #
 # 前置依赖：
 #   - php cli（Zend，用于引导 Hyperf 生成代理类）+ 项目 .env 可用
@@ -17,6 +18,9 @@
 #     swoole-typephp/bin/tpc.php。以上任意一项可用 PHP_BIN/PHP_HOME/PHPX_HOME/PHPX_CC/TPC_BIN
 #     环境变量覆盖
 #   - python3（给 dist 副本打 Hyperf 兼容补丁）
+#   - --embed 额外要求：构建 PHP 带 Zend OPcache（php -m | grep -i opcache），
+#     且 PHP 版本/ZTS 必须与运行时一致；首次构建要为全部 vendor 生成 opcode，耗时较长，
+#     后续构建复用 build/typephp/cache（脚本会保留该目录）
 #   - 全静态模式额外需要：clang（宿主）+ SDK 位于 ~/.typephp/phpx{ver}/full-static/sdk
 #     （SDK 构建/获取见 typephp-hyperf-notes.md「全静态编译」一节）
 #
@@ -30,7 +34,10 @@
 #   4. 组装 build/dist/：二进制 + ignore 清单文件（Zend 运行时加载）+ vendor
 #      （已编译的类/接口剔除、trait 保留）+ .env + 运行时共享库 + start.sh，
 #      并对 dist 副本打 Scanner/ProxyManager 两个 AOT 兼容补丁（不动开发树）
+#      --embed 时 vendor/app/core 的 PHP 已在二进制里，dist 只留 config/、composer.json/lock、
+#      验证码字体底图、public/、.env、scan.cache（不再复制 app/core PHP）
 #   5. 清理编译中间产物（build/typephp、build/$APP_NAME、*.rsp）
+#      --embed 模式保留 build/typephp/cache 以复用 vendor opcode 缓存
 #
 # 产物：
 #   build/dist/ 整个目录拷走即可运行（业务源码已编译进二进制，不含 app/core 源文件）：
@@ -55,9 +62,14 @@ APP_NAME="${APP_NAME:-my_app}"
 # （需随包带 typephp-lib 的 libphp.so/libphpx.so，目标机有 glibc 版本要求）。
 # 其余参数原样透传给 tpc.php（-O 0-3 / --lto / --debug / --profile 等）；不传时默认 -O2
 FULL_STATIC=true
+EMBED=false
 ARGS=()
 for a in "$@"; do
-    if [ "$a" = "--no-full-static" ]; then FULL_STATIC=false; else ARGS+=("$a"); fi
+    case "$a" in
+        --no-full-static) FULL_STATIC=false ;;
+        --embed) EMBED=true ;;
+        *) ARGS+=("$a") ;;
+    esac
 done
 [ ${#ARGS[@]} -eq 0 ] && ARGS=(-O2)
 if [ "$FULL_STATIC" = "true" ]; then OPT=(--full-static "${ARGS[@]}"); else OPT=("${ARGS[@]}"); fi
@@ -80,7 +92,124 @@ if [[ "$TPC_BIN" == */* ]]; then
 else
     command -v "$TPC_BIN" >/dev/null || { echo "错误：PATH 中找不到 $TPC_BIN（或用 TPC_BIN 指定 tpc.php 路径）" >&2; exit 1; }
 fi
+# 编译步骤固定跑在 PHP_HOME 上（tpc.php 的 shebang 是 `env php`）。不能全局改 PATH：
+# 前面的 `bin/hyperf.php list` 需要系统 php 的 swoole/pdo_mysql/redis 扩展。
+TPC_RUN=("$TPC_BIN")
+if [ -x "$PHP_HOME/bin/php" ]; then
+    if [[ "$TPC_BIN" == *.php ]]; then
+        TPC_RUN=("$PHP_HOME/bin/php" "$TPC_BIN")
+    elif TPC_PATH=$(command -v "$TPC_BIN" 2>/dev/null) && head -n1 "$TPC_PATH" | grep -q 'php'; then
+        TPC_RUN=("$PHP_HOME/bin/php" "$TPC_PATH")
+    fi
+fi
 echo "==> 工具链：php $PHP_VER，PHP_HOME=$PHP_HOME"
+
+# --embed 依赖 typephp 本地补丁（上游 issue #200）：编译期不能 disable
+# compact/extract/get_defined_vars/func_*，否则优化器会删掉它们读取的 CV。
+# 源码安装时按 marker 检测；二进制 tpc 无法检查，只给出警告。
+if [ "$EMBED" = "true" ]; then
+    TPC_SRC=''
+    if [[ "$TPC_BIN" == *.php ]]; then
+        TPC_SRC="$(cd "$(dirname "$TPC_BIN")/.." 2>/dev/null && pwd)/src/Build/EmbeddedOpcodeGenerator.php"
+    elif TPC_PATH=$(command -v "$TPC_BIN" 2>/dev/null) && [[ "$TPC_PATH" == *.php ]]; then
+        TPC_SRC="$(cd "$(dirname "$TPC_PATH")/.." 2>/dev/null && pwd)/src/Build/EmbeddedOpcodeGenerator.php"
+    fi
+    if [ -n "$TPC_SRC" ] && [ -f "$TPC_SRC" ]; then
+        if ! grep -q 'TYPEPHP_EMBED_KEEP_INDIRECT_VARS' "$TPC_SRC"; then
+            echo "错误：当前 typephp 缺少 embedded-files CV 补丁（上游 issue #200）。" >&2
+            echo "      补丁见 ~/.agents/skills/hyperf-typephp-aot/patches/typephp-embedded-indirect-vars.patch" >&2
+            exit 1
+        fi
+    else
+        echo "警告：无法确认 tpc 是否包含 embedded-files CV 补丁（非源码安装），请自行确认。" >&2
+    fi
+fi
+
+# ── Hyperf Scanner/ProxyManager AOT 兼容补丁 ──────────────────────────
+# 参数：vendor 根目录。非 embed 模式补 build/dist/vendor 副本；
+# embed 模式必须补开发树 vendor——嵌入的 opcode 来自开发树，dist 里没有 vendor。
+# embed 构建前备份、编译后原样还原（trap 兜底），不改变开发树最终内容。
+patch_vendor_aot() {
+    python3 - "$1" << 'PYEOF'
+import sys
+
+root = sys.argv[1].rstrip('/')
+
+# 补丁②：TypePHP AOT 类是 internal class，getFileName() 返回 false，原版 Scanner
+# 直接 lastModified(false) 抛 TypeError；同时 Finder 扫不到无源文件的 AOT 类，
+# 把预声明的 internal 类补进扫描集。
+p = root + '/hyperf/di/src/Annotation/Scanner.php'
+s = open(p, encoding='utf-8').read()
+old = """        foreach ($classes as $className => $reflectionClass) {
+            $reflectionClassMap[$className] = $reflectionClass->getFileName();
+            if ($this->filesystem->lastModified($reflectionClass->getFileName()) >= $lastCacheModified) {"""
+new = """        // TypePHP AOT 补丁②：AOT 类在磁盘上没有源文件，Finder 扫描不到，
+        // 注解（#[Cacheable] 等）无法收集；这里把预声明的 internal 类直接补充进扫描集
+        foreach (get_declared_classes() as $aotClass) {
+            if (! isset($classes[$aotClass])) {
+                try {
+                    $aotRef = new \\ReflectionClass($aotClass);
+                    if ($aotRef->isInternal() && $aotRef->getFileName() === false) {
+                        $classes[$aotClass] = $aotRef;
+                    }
+                } catch (\\Throwable $e) {
+                }
+            }
+        }
+
+        foreach ($classes as $className => $reflectionClass) {
+            $refFileName = $reflectionClass->getFileName();
+            if ($fileNameIsFalse = ($refFileName === false)) {
+                // TypePHP AOT 类是 internal class，getFileName() 返回 false，跳过缓存比对直接收集注解
+                $refFileName = '';
+            }
+            $reflectionClassMap[$className] = $refFileName;
+            if ($fileNameIsFalse || $this->filesystem->lastModified($refFileName) >= $lastCacheModified) {"""
+if old in s:
+    open(p, 'w', encoding='utf-8').write(s.replace(old, new))
+    print('patched:', p)
+else:
+    print('SKIP（已修补过或上游已变更）:', p)
+
+# 补丁③：AOT 类已预声明为 internal class，无法生成代理也无源文件可读，ProxyManager 直接跳过
+p3 = root + '/hyperf/di/src/Aop/ProxyManager.php'
+s3 = open(p3, encoding='utf-8').read()
+old3 = """        $ast = new Ast();
+        foreach ($proxies as $className => $aspects) {
+            $proxyFiles[$className] = $this->putProxyFile($ast, $className);
+        }"""
+new3 = """        $ast = new Ast();
+        foreach ($proxies as $className => $aspects) {
+            // TypePHP AOT 补丁：AOT 类已预声明为 internal class，无源文件也无法被代理，跳过
+            try {
+                if ((new \\ReflectionClass($className))->isInternal()) {
+                    continue;
+                }
+            } catch (\\Throwable $e) {
+            }
+            $proxyFiles[$className] = $this->putProxyFile($ast, $className);
+        }"""
+if old3 in s3:
+    open(p3, 'w', encoding='utf-8').write(s3.replace(old3, new3))
+    print('patched:', p3)
+else:
+    print('SKIP（已修补过或上游已变更）:', p3)
+PYEOF
+}
+
+VENDOR_PATCH_FILES=(
+    vendor/hyperf/di/src/Annotation/Scanner.php
+    vendor/hyperf/di/src/Aop/ProxyManager.php
+)
+VENDOR_PATCH_BAK=build/aot-vendor-patch-bak
+restore_vendor_patch() {
+    [ -d "$VENDOR_PATCH_BAK" ] || return 0
+    local f
+    for f in "${VENDOR_PATCH_FILES[@]}"; do
+        [ -f "$VENDOR_PATCH_BAK/$f" ] && cp -a "$VENDOR_PATCH_BAK/$f" "$f"
+    done
+    rm -rf "$VENDOR_PATCH_BAK"
+}
 
 # ── Hyperf 代理类接管 #[Inject]（AOT 适配核心机制）────────────────────
 # AOT 类是预声明的 internal class，运行时 Hyperf 代理无法顶替，#[Inject] 静默失效。
@@ -190,8 +319,44 @@ for i in "${!AOP_SOURCES[@]}"; do
   sed -i "/^# __PROXY_IGNORE_BEGIN__$/a\\  - ./$f" "$YML"
 done
 
+BUILD_YML="$YML"
+if [ "$EMBED" = "true" ]; then
+    # embedded-files 让 TypePHP 把普通文件原样归档、把未 AOT 的 PHP 编译成 opcode，
+    # 运行时按构建期绝对路径查表。vendor 必须整体嵌入（Composer autoload 的类映射
+    # 由 vendor/composer 内的 __DIR__ 计算，换机器后仍指向构建期路径）；
+    # app/core 一并嵌入，保证 Composer classmap 对 ignore 清单里的类也能命中。
+    # config 不能嵌入：Hyperf 用 Symfony Finder 遍历目录加载 config/autoload；
+    # public/attachment、.env、日志仍需真实可写目录。
+    BUILD_YML="typephp.embed.yml"
+    cp "$YML" "$BUILD_YML"
+    cat >> "$BUILD_YML" <<'EOF'
+
+# 由 build-dist.sh --embed 生成，构建结束自动删除
+embedded-files:
+  - ./vendor
+  - ./app
+  - ./core
+EOF
+fi
+
 echo '==> 编译 TypePHP 二进制'
-"$TPC_BIN" "$YML" "${OPT[@]}"
+if [ "$EMBED" = "true" ]; then
+    # 上次构建异常退出时可能遗留补丁，先还原再重新备份
+    restore_vendor_patch
+    for f in "${VENDOR_PATCH_FILES[@]}"; do
+        mkdir -p "$VENDOR_PATCH_BAK/$(dirname "$f")"
+        cp -a "$f" "$VENDOR_PATCH_BAK/$f"
+    done
+    trap 'restore_vendor_patch' EXIT INT TERM
+    echo '==> 临时应用 Hyperf 兼容补丁到开发树 vendor（编译后还原）'
+    patch_vendor_aot vendor
+fi
+"${TPC_RUN[@]}" "$BUILD_YML" "${OPT[@]}"
+[ "$BUILD_YML" = "$YML" ] || rm -f "$BUILD_YML"
+if [ "$EMBED" = "true" ]; then
+    restore_vendor_patch
+    trap - EXIT INT TERM
+fi
 
 echo '==> 组装分发目录 build/dist/'
 # 清 dist 前先停掉正在运行的旧实例：否则 pid 文件随目录被删，旧进程成孤儿占着端口，
@@ -212,11 +377,18 @@ mkdir -p "$DIST"
 # 二进制放分发根目录（入口会自动识别同目录布局）
 cp "build/$APP_NAME" "$DIST/$APP_NAME"
 
-# 只复制生成清单中 ignore 的文件（这些由 Zend 运行时加载，必须随包分发）；
-# 已编译进二进制的源码不再复制——ignore 问题全部解决后这里将只剩 vendor
+# 只复制生成清单中 ignore 的文件（这些由 Zend 运行时加载）；
+# --embed 时 app/core 里未编译的 PHP 已生成 opcode 写进二进制，不再复制；
+# config/ 不能嵌入（Hyperf 用 Symfony Finder 遍历目录加载），必须留在磁盘。
 echo '==> 复制 ignore 清单内的文件（保持目录结构）'
 awk '/^ignore:/{f=1;next} /^[a-zA-Z]/{f=0} f && /^  - \.\//{sub(/^  - \.\//,""); print}' "$YML" \
   | while read -r f; do
+      if [ "$EMBED" = "true" ]; then
+        case "$f" in
+          config/*) ;;
+          *) continue ;;
+        esac
+      fi
       # 代理接管的原类跳过不复制：类已被代理版 AOT 预声明为 internal class，
       # autoload 永不触发，dist 里这份原文件没有任何加载路径
       for g in ${PROXY_IGNORES[@]+"${PROXY_IGNORES[@]}"}; do
@@ -233,25 +405,34 @@ awk '/^ignore:/{f=1;next} /^[a-zA-Z]/{f=0} f && /^  - \.\//{sub(/^  - \.\//,"");
 mkdir -p "$DIST/app/Util/Captcha"
 cp -r app/Util/Captcha/font app/Util/Captcha/image "$DIST/app/Util/Captcha/"
 
-# vendor 默认整个运行时加载；sources 里显式拉入编译的 vendor 文件/目录中，
-# 类/接口编译后已预声明为 internal class，可从 dist 副本剔除；
-# 但 trait 只在编译期组合、运行时不注册（官方文档明确），Zend 加载的类 use 时仍需源文件——保留不删
-cp -r vendor "$DIST/"
+# vendor 默认整个运行时加载；--embed 时已全部写入二进制，dist 不再复制。
+# 非 embed 模式：sources 里显式拉入编译的 vendor 文件/目录中，类/接口编译后已
+# 预声明为 internal class，可从 dist 副本剔除；但 trait 只在编译期组合、运行时不
+# 注册（官方文档明确），Zend 加载的类 use 时仍需源文件——保留不删。
+if [ "$EMBED" = "true" ]; then
+    echo '==> --embed：vendor/app/core 已编入二进制，dist 跳过 vendor 复制'
+else
+    cp -r vendor "$DIST/"
+fi
 # public 只带静态资源（downloads/images 等）：attachment 是运行期上传目录
 # （file.php 的 local root），开发机里是真实测试文件，必须排除，避免体积膨胀和数据泄漏。
 mkdir -p "$DIST/public/attachment"
 tar -C public --exclude=attachment -cf - . | tar -C "$DIST/public" -xf -
-awk '/^sources:/{f=1;next} /^[a-zA-Z]/{f=0} f && /^  - \.\/vendor\//{sub(/^  - \.\//,""); print}' "$YML" \
-  | while read -r p; do
-      if [ -d "$DIST/$p" ]; then
-        find "$DIST/$p" -name '*.php' -type f | while read -r f; do
-          grep -qE '^trait ' "$f" || rm -f "$f"
+if [ "$EMBED" != "true" ]; then
+    awk '/^sources:/{f=1;next} /^[a-zA-Z]/{f=0} f && /^  - \.\/vendor\//{sub(/^  - \.\//,""); print}' "$YML" \
+      | while read -r p; do
+          if [ -d "$DIST/$p" ]; then
+            find "$DIST/$p" -name '*.php' -type f | while read -r f; do
+              grep -qE '^trait ' "$f" || rm -f "$f"
+            done
+            find "$DIST/$p" -depth -type d -empty -delete
+          elif [ -f "$DIST/$p" ]; then
+            grep -qE '^trait ' "$DIST/$p" || rm -f "$DIST/$p"
+          fi
         done
-        find "$DIST/$p" -depth -type d -empty -delete
-      elif [ -f "$DIST/$p" ]; then
-        grep -qE '^trait ' "$DIST/$p" || rm -f "$DIST/$p"
-      fi
-    done
+fi
+# composer.lock/json 不是装饰文件：Hyperf\Support\Composer 启动时会读 lock 的 extra
+# 来加载 ConfigProvider，缺任一都会直接启动失败。
 cp .env composer.json composer.lock "$DIST/"
 # dist 默认守护模式运行（Swoole 自带 daemonize，无需 nohup）；改端口编辑 dist/.env 的 HTTP_PORT。
 # SERVER_DAEMONIZE 同时被 start.sh 和 config/autoload/server.php 读取：
@@ -291,6 +472,7 @@ fi
 
 # Hyperf Scanner 兼容补丁：AOT 类是 internal class，getFileName() 返回 false，
 # 原版 Scanner.php:110 直接 lastModified(false) 抛 TypeError。仅修补分发副本，不动开发树。
+if [ "$EMBED" != "true" ]; then
 echo '==> 应用 Hyperf Scanner 兼容补丁（仅限 dist 副本）'
 python3 - << 'PYEOF'
 p = 'build/dist/vendor/hyperf/di/src/Annotation/Scanner.php'
@@ -350,6 +532,7 @@ if old3 in s3:
 else:
     print('SKIP（已修补过或上游已变更）:', p3)
 PYEOF
+fi
 
 # 内嵌 php.ini：swoole.use_shortname 是 PHP_INI_SYSTEM，只能启动前通过 ini 生效。
 # 动态版工具链 swoole 6.2.0 默认 Off 无感；全静态 SDK 里的 swoole 6.2.2 默认 On，
@@ -370,9 +553,16 @@ export LD_LIBRARY_PATH="$PWD/typephp-lib:${LD_LIBRARY_PATH:-}"
 mkdir -p runtime/logs
 
 PID_FILE=runtime/hyperf.pid
+SELF="$PWD/__APP_NAME__"
+# pid 文件可能来自 dist 整体拷贝：必须确认该 pid 的可执行文件就是当前目录的二进制，
+# 否则会把另一个目录里正在运行的同名实例杀掉（并行测试/灰度部署常见）。
+pid_is_self() {
+  [ -n "$1" ] || return 1
+  [ "$(readlink -f "/proc/$1/exe" 2>/dev/null)" = "$(readlink -f "$SELF" 2>/dev/null)" ]
+}
 if [ -f "$PID_FILE" ]; then
   OLD_PID=$(cat "$PID_FILE")
-  if kill -0 "$OLD_PID" 2>/dev/null; then
+  if kill -0 "$OLD_PID" 2>/dev/null && pid_is_self "$OLD_PID"; then
     echo "已在运行（pid $OLD_PID），执行重启..."
     kill "$OLD_PID"
     for i in $(seq 1 20); do
@@ -383,8 +573,15 @@ if [ -f "$PID_FILE" ]; then
       echo "优雅停止超时，强制结束 $OLD_PID"
       kill -9 "$OLD_PID"; sleep 1
     fi
+    RESTARTED=1
+  elif kill -0 "$OLD_PID" 2>/dev/null; then
+    echo "pid 文件指向其他目录的实例（pid $OLD_PID），忽略并清理"
+    rm -f "$PID_FILE"
   fi
-else
+fi
+# pid 文件不存在 / 指向其他实例 / 进程已死时，再按端口兜底找旧实例。
+# 刚重启完自己的实例时跳过：此时端口应已释放，残留 worker 由 Swoole 自己回收。
+if [ "${RESTARTED:-0}" != "1" ] && [ ! -f "$PID_FILE" ]; then
   # 兜底：pid 文件缺失（如 dist 被整体重建删掉）时按端口找旧实例。
   # master/manager/worker 都监听同一端口，master 的特征是：它的父进程不在这个
   # 端口占用者集合里（worker 的父进程是 manager/master，在集合内）。
@@ -397,7 +594,7 @@ else
   for p in $PIDS; do
     PPID_OF=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
     if ! echo "$PIDS" | grep -qx "$PPID_OF"; then
-      [ "$(ps -o comm= -p "$p" 2>/dev/null)" = "__APP_NAME__" ] && ORPHAN_PID=$p
+      [ "$(ps -o comm= -p "$p" 2>/dev/null)" = "__APP_NAME__" ] && pid_is_self "$p" && ORPHAN_PID=$p
       break
     fi
   done
@@ -413,7 +610,7 @@ else
       kill -9 "$ORPHAN_PID"; sleep 1
     fi
   elif [ -n "$PIDS" ]; then
-    echo "端口 $PORT 被其他程序占用（非 __APP_NAME__ 实例），请手动处理" >&2
+    echo "端口 $PORT 被其他实例/程序占用（不是当前目录的 __APP_NAME__），请改端口或手动处理" >&2
     exit 1
   fi
 fi
@@ -441,9 +638,15 @@ EOF
 sed -i "s/__APP_NAME__/$APP_NAME/g" "$DIST/start.sh"
 chmod +x "$DIST/start.sh"
 
-# 清理编译中间产物：二进制已复制进 dist，build/typephp 是生成的 C++/目标文件缓存，
-# 编译完成即无用，连同链接响应文件一起删除（下次编译为全量重新编译）
-rm -rf build/typephp "build/$APP_NAME" "build/$APP_NAME.rsp"
+# 清理编译中间产物：二进制已复制进 dist，build/typephp 是生成的 C++/目标文件缓存。
+# --embed 模式保留 cache/（vendor opcode 缓存，重建一次要几分钟到十几分钟）；
+# 其余生成物照常删除，下次编译仍为全量。
+if [ "$EMBED" = "true" ]; then
+    find build/typephp -mindepth 1 -maxdepth 1 ! -name cache -exec rm -rf {} + 2>/dev/null || true
+else
+    rm -rf build/typephp
+fi
+rm -rf "build/$APP_NAME" "build/$APP_NAME.rsp"
 
 ELAPSED=$(( $(date +%s) - START_TS ))
 echo "==> 完成：$DIST/ （$(du -sh "$DIST" | cut -f1)），耗时 $((ELAPSED / 60))m$((ELAPSED % 60))s"
