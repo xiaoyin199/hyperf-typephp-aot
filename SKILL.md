@@ -242,6 +242,17 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
 - 保持 `"minimum-stability": "stable"` + `"prefer-stable": true`，不要为 vendor 补丁放宽全局稳定性
 - **禁止直接改 `vendor/`**：下一次 `composer update/install` 会覆盖。曾因 `#[Inject]` → 构造函数注入的补丁只存在于 vendor，重新 clone 后 AOT 下鉴权全部 500（`call method guard on null`）
 - 升级流程：`git fetch upstream --tags` → `master` merge/rebase 新 tag（冲突只在补丁文件）→ 打新 tag 并 push → 改 `composer.json` → `composer update <pkg>` → 重新 AOT 编译并验证接口（不能只验证启动）
+
+### 2.7 单文件分发（资源物化）
+
+`--embed` 只解决 vendor/app/core；config/public/字体/scan.cache 仍在磁盘。要做“发布物一个二进制”，用资源物化：
+
+- 构建脚本生成 `build/bundle/manifest.php`（`version` + `force`/`config` 两组相对路径），把它和 `config`、`public` 只读子目录、字体、`runtime/container/scan.cache`、`composer.json/lock` 一起列进 `embedded-files`
+- 入口判断 `is_file(__DIR__ . '/../build/bundle/manifest.php')`：命中才物化，普通构建/`--embed` 构建行为不变（manifest 构建后删除，磁盘上不存在）
+- 物化时**读用 `__DIR__`**（编译期固化 = 嵌入表 key），**写用运行期 BASE_PATH**；`force` 组版本变化时覆盖，`config` 组只补缺失、不覆盖用户修改；写 `.bundle-version` 做幂等
+- 两个东西必须留在包外：`.env`（敏感配置）、`php.ini`（`swoole.use_shortname=Off` 是 `PHP_INI_SYSTEM`，必须启动前生效，缺它 Hyperf 拒绝启动）——所以“单文件”实际是「二进制 + .env + php.ini」
+- `scan.cache` 在 embed 模式下**不能运行时重建**（AOT 类无源文件，Scanner 无法重扫），只能随包或物化
+- 验证：首启后 config/public/scan.cache 生成、二次启动不重复物化、改 config 后重启保留、非 bundle 构建回归
 ## 三、typephp.yml 组织规则
 
 - **config/ 永远 ignore + 随包分发**：官方明确配置不支持编译，运行时 include 动态加载
