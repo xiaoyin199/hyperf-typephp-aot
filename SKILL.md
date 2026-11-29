@@ -126,6 +126,7 @@ php /path/to/swoole-typephp/bin/tpc.php project.yml
 6. **保留关键词方法**：`toInt/toFloat/toString/toBool/toArray` 只允许 `public`、非 static、无参数、返回类型精确匹配；带参数会直接报 `Conversion method ... must not accept arguments`（typephp#192 **官方 closed as not planned**，当前版本仍未放开）。需要参数就改名（`toText()/render()/describe()`）。`toAny/toRef/toObject/instanceOf/toStdList/toStdDict/toStream/toBigInt/toBigFloat/toDecimal` 普通类禁止声明。
 7. **其它官方明确禁止**：`$$` 可变变量、`extract`、`Closure::bind/call/bindTo`、闭包/箭头函数按引用返回、`declare(strict_types=0)`、对未定义变量 isset、`$array[null]` 键（会被当 `$array[]` 追加）。
 8. **自研框架按「文件是否存在」定位类的逻辑**（如魔术方法 `__get` 按约定类名找文件做隐式注入）：`file_exists` 必须改 `class_exists`——AOT 类无磁盘文件。
+9. **引用参数方法（同时要跑 Zend 的项目）**：`Hyperf\Redis\Redis::scan(&$cursor, ...)` 这类扩展方法在 AOT 结果代码里直接传变量会报 `must be passed by reference, value given`。`toRef()` 只在 TypePHP 下有效（Zend 会 `Call to a member function toRef() on null/int`），所以**双跑项目不要用 `toRef()`**：把调用包进 `typephp.yml` ignore 的运行时文件（如 `app/Util/Functions.php::redisScanKeys()`），由 Zend 执行，编译代码只按值传参。
 
 ## 二、框架机制冲突与标准解法
 
