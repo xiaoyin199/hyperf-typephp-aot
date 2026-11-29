@@ -15,10 +15,10 @@
 #
 # 前置依赖：
 #   - php cli（Zend，用于引导 Hyperf 生成代理类）+ 项目 .env 可用
-#   - TypePHP 工具链：按当前 php 版本自动选用 ~/.typephp/{php{ver},phpx{ver},bin/g++}；
-#     编译器默认取 PATH 中的 tpc 命令（官方发布包），源码安装则用 TPC_BIN 指向
-#     swoole-typephp/bin/tpc.php。以上任意一项可用 PHP_BIN/PHP_HOME/PHPX_HOME/PHPX_CC/TPC_BIN
-#     环境变量覆盖
+#   - TypePHP 工具链：按当前 php 版本自动选用 $TYPEPHP_HOME/{php{ver},phpx{ver},bin/g++}
+#     （TYPEPHP_HOME 缺省 ~/.typephp）；编译器默认取 PATH 中的 typephp/tpc 命令，
+#     源码安装则用 TPC_BIN 或 TYPEPHP_SRC 指向 swoole-typephp 目录。任意一项都可用
+#     TYPEPHP_HOME/TYPEPHP_SRC/PHP_BIN/PHP_HOME/PHPX_HOME/PHPX_CC/TPC_BIN/TPC_WRAPPER 覆盖
 #   - python3（给 dist 副本打 Hyperf 兼容补丁）
 #   - --embed 额外要求：构建 PHP 带 Zend OPcache（php -m | grep -i opcache），
 #     且 PHP 版本/ZTS 必须与运行时一致；首次构建要为全部 vendor 生成 opcode，耗时较长，
@@ -93,11 +93,12 @@ if [ "$FULL_STATIC" = "true" ]; then OPT=(--full-static "${ARGS[@]}"); else OPT=
 # 换 php 版本（changephp）后无需改脚本。任意路径可用同名环境变量覆盖。
 PHP_BIN="${PHP_BIN:-php}"
 TYPEPHP_HOME="${TYPEPHP_HOME:-$HOME/.typephp}"
+TYPEPHP_SRC="${TYPEPHP_SRC:-$HOME/www/typephp/swoole-typephp}"
 PHP_VER=$("$PHP_BIN" -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;')
 export PHP_HOME="${PHP_HOME:-$TYPEPHP_HOME/php$PHP_VER}"
 export PHPX_HOME="${PHPX_HOME:-$TYPEPHP_HOME/phpx$PHP_VER}"
 export PHPX_CC="${PHPX_CC:-$TYPEPHP_HOME/bin/g++}"
-# 编译器定位：显式 TPC_BIN > TPC_WRAPPER > PATH 中的 typephp > PATH 中的 tpc > 常见源码安装位置
+# 编译器定位：显式 TPC_BIN > TPC_WRAPPER > PATH 中的 typephp > PATH 中的 tpc > $TYPEPHP_SRC
 # 注意：shell 函数（.zshrc 里的 typephp）在非交互 bash 中不可见，需要落成 PATH 里的可执行脚本。
 if [ -z "${TPC_BIN:-}" ]; then
     if [ -n "${TPC_WRAPPER:-}" ]; then
@@ -108,9 +109,9 @@ if [ -z "${TPC_BIN:-}" ]; then
         echo "==> 使用 PATH 中的 typephp 封装：$TPC_BIN"
     elif command -v tpc >/dev/null 2>&1; then
         TPC_BIN=tpc
-    elif [ -x "$HOME/www/typephp/swoole-typephp/bin/tpc.php" ]; then
-        TPC_BIN="$HOME/www/typephp/swoole-typephp/bin/tpc.php"
-        echo "==> PATH 中没有 tpc，自动使用 $TPC_BIN（可用 TPC_BIN 覆盖）"
+    elif [ -x "$TYPEPHP_SRC/bin/tpc.php" ]; then
+        TPC_BIN="$TYPEPHP_SRC/bin/tpc.php"
+        echo "==> PATH 中没有 typephp/tpc，自动使用 $TPC_BIN（可用 TPC_BIN/TYPEPHP_SRC 覆盖）"
     else
         TPC_BIN=tpc
     fi
@@ -146,13 +147,13 @@ if [ "$EMBED" = "true" ]; then
         TPC_SRC="$(cd "$(dirname "$TPC_PATH")/.." 2>/dev/null && pwd)/src/Build/EmbeddedOpcodeGenerator.php"
     fi
     # 用 typephp/tpc 封装（非 .php 路径）时，从默认源码安装位置找补丁标记
-    if [ ! -f "${TPC_SRC:-}" ] && [ -f "$HOME/www/typephp/swoole-typephp/src/Build/EmbeddedOpcodeGenerator.php" ]; then
-        TPC_SRC="$HOME/www/typephp/swoole-typephp/src/Build/EmbeddedOpcodeGenerator.php"
+    if [ ! -f "${TPC_SRC:-}" ] && [ -f "$TYPEPHP_SRC/src/Build/EmbeddedOpcodeGenerator.php" ]; then
+        TPC_SRC="$TYPEPHP_SRC/src/Build/EmbeddedOpcodeGenerator.php"
     fi
     if [ -n "$TPC_SRC" ] && [ -f "$TPC_SRC" ]; then
         if ! grep -q 'TYPEPHP_EMBED_KEEP_INDIRECT_VARS' "$TPC_SRC"; then
             echo "错误：当前 typephp 缺少 embedded-files CV 补丁（上游 issue #200）。" >&2
-            echo "      补丁见 ~/.agents/skills/hyperf-typephp-aot/patches/typephp-embedded-indirect-vars.patch" >&2
+            echo "      补丁见本 skill 目录内 patches/typephp-embedded-indirect-vars.patch" >&2
             exit 1
         fi
     else

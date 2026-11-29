@@ -56,8 +56,8 @@ description: Hyperf 框架项目的 TypePHP（AOT 静态编译）适配规范与
 
 | 路径 | 用途 |
 |---|---|
-| `tpc`（PATH）或 `~/www/typephp/swoole-typephp/bin/tpc.php` | 编译器入口；官方发布包用 PATH 里的 `tpc`，源码安装用 `TPC_BIN` 指向 `tpc.php` |
-| `~/www/typephp/build/` | 工具链持久构建区：`dist/` 归档、`logs/`、Runtime Layer 与 SDK 中间目录；**不要放 `/tmp`** |
+| `tpc`（PATH）或 `$TYPEPHP_SRC/bin/tpc.php`（默认 `~/www/typephp/swoole-typephp`） | 编译器入口；官方发布包用 PATH 里的 `tpc`，源码安装用 `TPC_BIN`/`TYPEPHP_SRC` 指定 |
+| `$TYPEPHP_SRC/build/` | 工具链持久构建区：`dist/` 归档、`logs/`、Runtime Layer 与 SDK 中间目录；**不要放 `/tmp`** |
 | `<项目>/build/typephp/` | 编译中间产物（排障用） |
 | `<项目>/build/$APP_NAME` | 编译出的二进制，名字必须与 `typephp.yml` 的 `output` 一致 |
 | `<项目>/build/dist/` | 最终分发目录（整个拷走即可运行） |
@@ -80,59 +80,65 @@ description: Hyperf 框架项目的 TypePHP（AOT 静态编译）适配规范与
 `file` 应显示 `statically linked`、`ldd` 应为 `not a dynamic executable`；最终以空 alpine 容器挂载 `dist/` 实跑为准。
 `--no-full-static` 的动态产物不适用，它依赖目标机 glibc 和 `typephp-lib`。
 
-### `typephp` 函数（交互式统一入口）
+### `typephp` 统一入口（落成 `~/.local/bin/typephp`）
 
-工具链按上面的布局放好后，把下面函数写进 `~/.zshrc` / `~/.bashrc`：
+工具链按上面的布局放好后，把入口落成 PATH 里的可执行文件——交互式 shell、CI、
+`build-dist.sh` 共用同一份。**所有路径都是变量，默认值只是约定，换目录设环境变量即可，不改脚本。**
 
 ```bash
-# typephp（跟随 changephp 切换的 php 版本，自动选用 ~/.typephp 下对应版本的工具链）
-typephp() {
-  local ver=$(php -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;' 2>/dev/null)
-  if [[ ! -d "$HOME/.typephp/php$ver" ]]; then
-    echo "typephp: 当前 php 是 $ver，但 ~/.typephp/php$ver 工具链未搭建" >&2
-    return 1
-  fi
-  PHP_HOME="$HOME/.typephp/php$ver" \
-  PHPX_HOME="$HOME/.typephp/phpx$ver" \
-  PHPX_CC="$HOME/.typephp/bin/g++" \
-  "$HOME/www/typephp/swoole-typephp/bin/tpc.php" "$@"
-}
+mkdir -p ~/.local/bin
+cat > ~/.local/bin/typephp <<'EOF'
+#!/usr/bin/env zsh
+# 统一入口：跟随当前 php 版本自动选用工具链；所有路径均可用环境变量覆盖。
+set -e
+: "${TYPEPHP_HOME:=$HOME/.typephp}"                   # 工具链根目录
+: "${TYPEPHP_SRC:=$HOME/www/typephp/swoole-typephp}"  # 编译器源码目录（含 bin/tpc.php）
+ver=$(php -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;' 2>/dev/null)
+[[ -d "$TYPEPHP_HOME/php$ver" ]] || {
+  echo "typephp: $TYPEPHP_HOME/php$ver 未搭建（用 TYPEPHP_HOME 覆盖）" >&2; exit 1; }
+export PHP_HOME="${PHP_HOME:-$TYPEPHP_HOME/php$ver}"
+export PHPX_HOME="${PHPX_HOME:-$TYPEPHP_HOME/phpx$ver}"
+export PHPX_CC="${PHPX_CC:-$TYPEPHP_HOME/bin/g++}"
+exec "${TPC_BIN:-$TYPEPHP_SRC/bin/tpc.php}" "$@"
+EOF
+chmod +x ~/.local/bin/typephp
 ```
 
-原理：`php -r` 取当前 PATH 里 php 的 major.minor → 拼出 `PHP_HOME/PHPX_HOME/PHPX_CC` →
-带这三个变量执行 `tpc.php "$@"`。版本完全由当前 php 决定；自己编译的 PHP / PHPX 放进
-`php{ver}/`、`phpx{ver}/` 后即可直接使用。
+原理：`php -r` 取当前 PATH 里 php 的 major.minor（84/85…）→ 按 `TYPEPHP_HOME` 拼出
+`PHP_HOME/PHPX_HOME/PHPX_CC` → 带这三个变量执行 `TPC_BIN` 或 `TYPEPHP_SRC/bin/tpc.php`，
+参数原样透传。换 PHP 版本（`changephp`）后无需改任何东西；自己编译的 PHP / PHPX 放进
+`$TYPEPHP_HOME/php{ver}`、`phpx{ver}` 即可。
 
-不想用这套路径也可以，`tpc.php` 只认这三个环境变量，等价于：
+落成命令后**不必**再在 `~/.zshrc` 定义同名函数：命令位于 PATH，非交互脚本同样可见。
+之后 `./build-dist.sh --bundle` 零参数即可，输出会显示 `使用 PATH 中的 typephp 封装`。
+（若你仍保留同名 shell 函数，函数优先于 PATH 命令，两者逻辑一致即可，不要各自硬编码路径。）
+
+#### 可覆盖的环境变量（全部可选）
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `TYPEPHP_HOME` | `~/.typephp` | 工具链根目录（其下 `php{ver}`、`phpx{ver}`、`bin/g++`） |
+| `TYPEPHP_SRC` | `~/www/typephp/swoole-typephp` | 编译器源码目录（`bin/tpc.php`、`src/Build/*`） |
+| `PHP_BIN` | `php`（PATH 中） | 版本探测用的 php，可指向任意绝对路径 |
+| `PHP_HOME` / `PHPX_HOME` / `PHPX_CC` | 由 `TYPEPHP_HOME` + 版本推导 | tpc 需要的 PHP 前缀 / PHPX 前缀 / 编译器包装器 |
+| `TPC_BIN` | 自动探测 | 直接指定编译器（`tpc` 命令名或 `tpc.php` 路径），优先级最高 |
+| `TPC_WRAPPER` | 空 | 指定封装脚本，等价 TPC_BIN 但优先级低于它 |
+| `APP_NAME` | `typephp.yml` 的 `name` | 产物二进制名 |
+| `BUNDLE_PUBLIC_PATHS` / `BUNDLE_EXTRA_PATHS` / `BUNDLE_EXCLUDE_PATHS` | 见脚本 | `--bundle` 资源清单（public 只读目录 / 额外资源 / 排除前缀） |
+
+`build-dist.sh` 的编译器定位顺序：
+`TPC_BIN` > `TPC_WRAPPER` > PATH 中 `typephp` > PATH 中 `tpc` > `$TYPEPHP_SRC/bin/tpc.php`；
+工具链目录缺失时按 `TYPEPHP_HOME` 推导，全部可用上面的变量覆盖。
+
+完全不用本仓库约定路径时，`tpc.php` 只认三个变量，等价写法：
 
 ```bash
 PHP_HOME=/opt/php85 PHPX_HOME=/opt/phpx85 PHPX_CC=/opt/typephp-g++ \
 php /path/to/swoole-typephp/bin/tpc.php project.yml
 ```
 
-注意：函数只对交互式 shell 生效，`[[ ]]` 需 zsh/bash；`build-dist.sh` 内部按 `PHP_BIN`
-做同样的版本探测。
-
-如果希望构建脚本/CI 复用这个封装，把它落成 PATH 里的可执行命令（如 `~/.local/bin/typephp`，
-内容同上面的函数，`exec tpc.php "$@"`）。`build-dist.sh` 的编译器定位顺序是：
-
-`TPC_BIN` > `TPC_WRAPPER` > PATH 中的 `typephp` > PATH 中的 `tpc` > `~/www/typephp/swoole-typephp/bin/tpc.php`
-
-```bash
-cat > ~/.local/bin/typephp <<'EOF'
-#!/usr/bin/env zsh
-set -e
-ver=$(php -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;' 2>/dev/null)
-[[ -d "$HOME/.typephp/php$ver" ]] || { echo "typephp: ~/.typephp/php$ver 未搭建" >&2; exit 1; }
-export PHP_HOME="$HOME/.typephp/php$ver"
-export PHPX_HOME="$HOME/.typephp/phpx$ver"
-export PHPX_CC="$HOME/.typephp/bin/g++"
-exec "$HOME/www/typephp/swoole-typephp/bin/tpc.php" "$@"
-EOF
-chmod +x ~/.local/bin/typephp
-```
-
-之后 `./build-dist.sh --bundle` 零参数即可，输出会显示 `使用 PATH 中的 typephp 封装`。
+注意：shell 函数只对交互式 shell 生效（`[[ ]]` 需 zsh/bash），CI/非交互脚本不加载
+`.zshrc`，所以统一入口请用 `~/.local/bin/typephp` 这类可执行文件。
 
 ## 一、代码红线（Zend 合法但 TypePHP 拒绝或语义不一致）
 

@@ -95,8 +95,8 @@ cd /path/to/your-hyperf-project
 
 | 路径 | 用途 |
 |---|---|
-| `tpc`（PATH）或 `~/www/typephp/swoole-typephp/bin/tpc.php` | 编译器入口；官方发布包用 PATH 里的 `tpc`，源码安装用 `TPC_BIN` 指向 `tpc.php` |
-| `~/www/typephp/build/` | 工具链持久构建区：`dist/` 归档、`logs/`、Runtime Layer 与 SDK 中间目录；**不要放 `/tmp`** |
+| `tpc`（PATH）或 `$TYPEPHP_SRC/bin/tpc.php`（默认 `~/www/typephp/swoole-typephp`） | 编译器入口；官方发布包用 PATH 里的 `tpc`，源码安装用 `TPC_BIN`/`TYPEPHP_SRC` 指定 |
+| `$TYPEPHP_SRC/build/` | 工具链持久构建区：`dist/` 归档、`logs/`、Runtime Layer 与 SDK 中间目录；**不要放 `/tmp`** |
 | `<项目>/build/typephp/` | 编译中间产物（排障用） |
 | `<项目>/build/$APP_NAME` | 编译出的二进制，名字必须与 `typephp.yml` 的 `output` 一致 |
 | `<项目>/build/dist/` | 最终分发目录（整个拷走即可运行） |
@@ -126,37 +126,44 @@ cd /path/to/your-hyperf-project
 
 ## 工具链位置与 `typephp` 命令
 
-把工具链按上面的布局放好就行：PHP 本体放 `~/.typephp/php{ver}/`，自己编译的 PHPX 放
-`~/.typephp/phpx{ver}/`（`include/`、`lib/libphpx.so`、`src/`、`thirdparty/`、`full-static/sdk/`），
-编译包装器放 `~/.typephp/bin/g++`。之后用下面这个函数作为统一入口：
+把工具链按上面的布局放好就行：PHP 本体放 `$TYPEPHP_HOME/php{ver}/`，自己编译的 PHPX 放
+`$TYPEPHP_HOME/phpx{ver}/`（`include/`、`lib/libphpx.so`、`src/`、`thirdparty/`、`full-static/sdk/`），
+编译包装器放 `$TYPEPHP_HOME/bin/g++`（`TYPEPHP_HOME` 默认 `~/.typephp`）。之后落成
+PATH 里的统一入口 `~/.local/bin/typephp`：
 
 ```bash
-# typephp（跟随 changephp 切换的 php 版本，自动选用 ~/.typephp 下对应版本的工具链）
-typephp() {
-  local ver=$(php -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;' 2>/dev/null)
-  if [[ ! -d "$HOME/.typephp/php$ver" ]]; then
-    echo "typephp: 当前 php 是 $ver，但 ~/.typephp/php$ver 工具链未搭建" >&2
-    return 1
-  fi
-  PHP_HOME="$HOME/.typephp/php$ver" \
-  PHPX_HOME="$HOME/.typephp/phpx$ver" \
-  PHPX_CC="$HOME/.typephp/bin/g++" \
-  "$HOME/www/typephp/swoole-typephp/bin/tpc.php" "$@"
-}
+mkdir -p ~/.local/bin
+cat > ~/.local/bin/typephp <<'EOF'
+#!/usr/bin/env zsh
+# 统一入口：跟随当前 php 版本自动选用工具链；所有路径均可用环境变量覆盖。
+set -e
+: "${TYPEPHP_HOME:=$HOME/.typephp}"                   # 工具链根目录
+: "${TYPEPHP_SRC:=$HOME/www/typephp/swoole-typephp}"  # 编译器源码目录（含 bin/tpc.php）
+ver=$(php -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;' 2>/dev/null)
+[[ -d "$TYPEPHP_HOME/php$ver" ]] || {
+  echo "typephp: $TYPEPHP_HOME/php$ver 未搭建（用 TYPEPHP_HOME 覆盖）" >&2; exit 1; }
+export PHP_HOME="${PHP_HOME:-$TYPEPHP_HOME/php$ver}"
+export PHPX_HOME="${PHPX_HOME:-$TYPEPHP_HOME/phpx$ver}"
+export PHPX_CC="${PHPX_CC:-$TYPEPHP_HOME/bin/g++}"
+exec "${TPC_BIN:-$TYPEPHP_SRC/bin/tpc.php}" "$@"
+EOF
+chmod +x ~/.local/bin/typephp
 ```
 
 原理只有三步：
 
 1. `php -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;'` 取当前 PATH 里 `php` 的 major.minor（如 `85`）；
-2. 拼出 `PHP_HOME=~/.typephp/php85`、`PHPX_HOME=~/.typephp/phpx85`、`PHPX_CC=~/.typephp/bin/g++`；
-3. 带着这三个变量执行 `tpc.php`，参数原样透传。
+2. 按 `TYPEPHP_HOME` 拼出 `PHP_HOME=$TYPEPHP_HOME/php85`、`PHPX_HOME=$TYPEPHP_HOME/phpx85`、`PHPX_CC=$TYPEPHP_HOME/bin/g++`；
+3. 带着这三个变量执行 `TPC_BIN` 或 `$TYPEPHP_SRC/bin/tpc.php`，参数原样透传。
 
 所以版本完全由“当前 php”决定：`changephp85` 后 `typephp typephp.yml` 走 8.5 工具链，`changephp84` 后走 8.4，
 不需要每次手工导出环境变量。自己编译的 PHP / PHPX 只要放进对应目录，这套命令就能直接用。
+路径不在默认位置时，用 `TYPEPHP_HOME` / `TYPEPHP_SRC` / `PHP_HOME` / `PHPX_HOME` / `PHPX_CC` /
+`TPC_BIN` 覆盖，脚本本身不用改。
 
 ### 不想用这套路径？
 
-`typephp()` 只是语法糖，`tpc.php` 真正认的是三个环境变量，用自己的路径等价于：
+`typephp` 入口只是语法糖，`tpc.php` 真正认的是三个环境变量，用自己的路径等价于：
 
 ```bash
 PHP_HOME=/opt/php85 \
@@ -165,12 +172,13 @@ PHPX_CC=/opt/typephp-g++ \
 php /path/to/swoole-typephp/bin/tpc.php project.yml
 ```
 
-`build-dist.sh` 内部也做了同样的探测（`PHP_BIN` → 版本 → `PHP_HOME/PHPX_HOME/PHPX_CC`），
-所以 `changephp85 && ./build-dist.sh` 不依赖 `typephp()` 函数；路径不同时用
-`PHP_HOME` / `PHPX_HOME` / `PHPX_CC` / `TPC_BIN` 覆盖即可。
+`build-dist.sh` 内部也做了同样的探测（`PHP_BIN` → 版本 → `PHP_HOME/PHPX_HOME/PHPX_CC`，
+编译器按 `TPC_BIN` > `TPC_WRAPPER` > PATH `typephp` > PATH `tpc` > `$TYPEPHP_SRC/bin/tpc.php`），
+所以 `changephp85 && ./build-dist.sh` 不依赖任何 shell 函数；路径不同时用
+`TYPEPHP_HOME` / `TYPEPHP_SRC` / `PHP_HOME` / `PHPX_HOME` / `PHPX_CC` / `TPC_BIN` 覆盖即可。
 
-> `typephp()` 定义在 `~/.zshrc` / `~/.bashrc`（`[[ ]]` 语法，需 zsh/bash），只对交互式 shell 生效；
-> 非交互脚本里不会自动加载。
+> 也可以不用可执行文件、改成 `~/.zshrc` 里的同名函数，但函数只对交互式 shell 生效
+> （`[[ ]]` 需 zsh/bash），CI/非交互脚本不会加载；两种方式逻辑一致，别各自硬编码路径。
 
 ## 作为 AI Agent Skill 使用
 
