@@ -9,6 +9,8 @@
 #   ./build-dist.sh --debug          # debug 模式（关优化、带调试符号）
 #   ./build-dist.sh --no-full-static # 退回动态链接模式（需随包带 typephp-lib）
 #   ./build-dist.sh --embed          # 把 vendor/app/core 嵌入二进制（dist 不再带 vendor）
+#   ./build-dist.sh --bundle         # 单文件分发：config/public/字体/scan.cache 也嵌入，
+#                                    # 首次启动自动物化到 exe 同级目录（隐含 --embed）
 #   除 --no-full-static / --embed 外，所有参数原样透传给 tpc.php
 #
 # 前置依赖：
@@ -63,11 +65,20 @@ APP_NAME="${APP_NAME:-my_app}"
 # 其余参数原样透传给 tpc.php（-O 0-3 / --lto / --debug / --profile 等）；不传时默认 -O2
 FULL_STATIC=true
 EMBED=false
+BUNDLE=false
+# --bundle 资源清单（按项目改，空格分隔；目录递归）：
+#   BUNDLE_EXTRA_PATHS   额外运行时资源（字体/底图等；通常已在 ./app 里，无需重复）
+#   BUNDLE_PUBLIC_PATHS  public 下需要随包的只读子目录（上传目录不要放进来）
+#   BUNDLE_EXCLUDE_PATHS 明确排除的路径前缀
+BUNDLE_EXTRA_PATHS="${BUNDLE_EXTRA_PATHS:-app/Util/Captcha}"
+BUNDLE_PUBLIC_PATHS="${BUNDLE_PUBLIC_PATHS:-public/downloads public/images}"
+BUNDLE_EXCLUDE_PATHS="${BUNDLE_EXCLUDE_PATHS:-public/attachment}"
 ARGS=()
 for a in "$@"; do
     case "$a" in
         --no-full-static) FULL_STATIC=false ;;
         --embed) EMBED=true ;;
+        --bundle) BUNDLE=true; EMBED=true ;;
         *) ARGS+=("$a") ;;
     esac
 done
@@ -320,6 +331,45 @@ for i in "${!AOP_SOURCES[@]}"; do
 done
 
 BUILD_YML="$YML"
+cleanup_all() {
+    if [ "$EMBED" = "true" ]; then restore_vendor_patch; fi
+    if [ "$BUNDLE" = "true" ]; then clear_bundle_state; fi
+    return 0
+}
+if [ "$BUNDLE" = "true" ]; then
+    clear_bundle_state() {
+        awk '
+            /^# __BUNDLE_SOURCES_BEGIN__$/ { print; skip=1; next }
+            /^# __BUNDLE_SOURCES_END__$/ { skip=0; print; next }
+            skip { next }
+            { print }
+        ' "$YML" > "$YML.tmp" && mv "$YML.tmp" "$YML"
+        rm -rf build/bundle
+    }
+    trap cleanup_all EXIT INT TERM
+    # 单文件分发：把 config/public/字体/scan.cache 等运行期资源也交给 embedded-files 归档。
+    # 归档 key 是构建期绝对路径，入口用 __DIR__ 拼路径读取（不能用运行期 BASE_PATH）。
+    # 物化清单编译进二进制，首启由 bin/typephp_main.php 写到 exe 同级目录。
+    mkdir -p build/bundle
+    BUNDLE_VERSION="$(date +%Y%m%d%H%M%S)-$(git rev-parse --short HEAD 2>/dev/null || echo local)"
+    {
+        echo '<?php'
+        echo '// 由 build-dist.sh --bundle 生成，构建结束删除，请勿手改'
+        echo 'return ['
+        echo "    'version' => '${BUNDLE_VERSION}',"
+        echo '    // 版本变化时强制覆盖的资源（只读）'
+        echo "    'force' => ["
+        find $BUNDLE_EXTRA_PATHS $BUNDLE_PUBLIC_PATHS runtime/container/scan.cache composer.json composer.lock \
+            -type f $(for e in $BUNDLE_EXCLUDE_PATHS; do printf -- "-not -path '%s/*' " "$e"; done) \
+            2>/dev/null | sort | sed "s#^#        '#; s#\$#',#"
+        echo '    ],'
+        echo '    // 用户可修改的配置：已存在则不覆盖'
+        echo "    'config' => ["
+        find config -type f 2>/dev/null | sort | sed "s#^#        '#; s#\$#',#"
+        echo '    ],'
+        echo '];'
+    } > build/bundle/manifest.php
+fi
 if [ "$EMBED" = "true" ]; then
     # embedded-files 让 TypePHP 把普通文件原样归档、把未 AOT 的 PHP 编译成 opcode，
     # 运行时按构建期绝对路径查表。vendor 必须整体嵌入（Composer autoload 的类映射
@@ -337,6 +387,14 @@ embedded-files:
   - ./app
   - ./core
 EOF
+    if [ "$BUNDLE" = "true" ]; then
+        {
+            echo '  - ./config'
+            for p in $BUNDLE_PUBLIC_PATHS runtime/container/scan.cache build/bundle/manifest.php composer.json composer.lock; do
+                echo "  - ./$p"
+            done
+        } >> "$BUILD_YML"
+    fi
 fi
 
 echo '==> 编译 TypePHP 二进制'
@@ -347,16 +405,13 @@ if [ "$EMBED" = "true" ]; then
         mkdir -p "$VENDOR_PATCH_BAK/$(dirname "$f")"
         cp -a "$f" "$VENDOR_PATCH_BAK/$f"
     done
-    trap 'restore_vendor_patch' EXIT INT TERM
     echo '==> 临时应用 Hyperf 兼容补丁到开发树 vendor（编译后还原）'
     patch_vendor_aot vendor
 fi
 "${TPC_RUN[@]}" "$BUILD_YML" "${OPT[@]}"
 [ "$BUILD_YML" = "$YML" ] || rm -f "$BUILD_YML"
-if [ "$EMBED" = "true" ]; then
-    restore_vendor_patch
-    trap - EXIT INT TERM
-fi
+cleanup_all
+trap - EXIT INT TERM
 
 echo '==> 组装分发目录 build/dist/'
 # 清 dist 前先停掉正在运行的旧实例：否则 pid 文件随目录被删，旧进程成孤儿占着端口，
@@ -380,6 +435,12 @@ cp "build/$APP_NAME" "$DIST/$APP_NAME"
 # 只复制生成清单中 ignore 的文件（这些由 Zend 运行时加载）；
 # --embed 时 app/core 里未编译的 PHP 已生成 opcode 写进二进制，不再复制；
 # config/ 不能嵌入（Hyperf 用 Symfony Finder 遍历目录加载），必须留在磁盘。
+if [ "$BUNDLE" = "true" ]; then
+    # 单文件分发：config/public/字体/scan.cache/composer.* 已编入二进制，
+    # 由入口首启物化；dist 只留二进制 + .env（敏感配置不编进二进制）。
+    echo '==> --bundle：资源已编入二进制，首启自动物化，dist 仅保留二进制 + .env'
+    cp .env "$DIST/"
+else
 echo '==> 复制 ignore 清单内的文件（保持目录结构）'
 awk '/^ignore:/{f=1;next} /^[a-zA-Z]/{f=0} f && /^  - \.\//{sub(/^  - \.\//,""); print}' "$YML" \
   | while read -r f; do
@@ -401,9 +462,12 @@ awk '/^ignore:/{f=1;next} /^[a-zA-Z]/{f=0} f && /^  - \.\//{sub(/^  - \.\//,"");
     done
 
 # 运行期资源（非 PHP 文件，不参与编译也不进 ignore 清单，但业务运行时要读）：
-# 点选验证码的底图与中文字体（ClickCaptcha 已改用 BASE_PATH 定位，路径保持 app/Util/Captcha/ 结构）
-mkdir -p "$DIST/app/Util/Captcha"
-cp -r app/Util/Captcha/font app/Util/Captcha/image "$DIST/app/Util/Captcha/"
+# 默认是点选验证码的字体/底图；按项目用 BUNDLE_EXTRA_PATHS 覆盖
+for p in $BUNDLE_EXTRA_PATHS; do
+    [ -e "$p" ] || continue
+    mkdir -p "$DIST/$(dirname "$p")"
+    cp -r "$p" "$DIST/$p"
+done
 
 # vendor 默认整个运行时加载；--embed 时已全部写入二进制，dist 不再复制。
 # 非 embed 模式：sources 里显式拉入编译的 vendor 文件/目录中，类/接口编译后已
@@ -462,6 +526,7 @@ $c[1] = [];
 $c[2] = [];
 file_put_contents($f, serialize($c));
 ' "$DIST/runtime/container/scan.cache"
+fi
 
 # TypePHP 嵌入式运行时依赖的共享库（换机器部署必须带上；跟随上面探测到的工具链版本）
 # 全静态模式下二进制已自包含，跳过（省 ~100M 包体）
@@ -540,6 +605,7 @@ fi
 cat > "$DIST/php.ini" << 'EOF'
 swoole.use_shortname = Off
 EOF
+if [ "$BUNDLE" != "true" ]; then
 
 # 启动脚本：PHPRC 指向 dist 目录读上面的 php.ini；动态版另设 LD_LIBRARY_PATH。
 # 幂等启动：pid 文件存在且进程活着 → 先停再起（即重启）；pid 文件缺失但端口被占
@@ -637,6 +703,9 @@ fi
 EOF
 sed -i "s/__APP_NAME__/$APP_NAME/g" "$DIST/start.sh"
 chmod +x "$DIST/start.sh"
+else
+    echo '==> --bundle：跳过 start.sh（直接运行二进制；php.ini 仍随包，Swoole 短名必须在启动前关闭）'
+fi
 
 # 清理编译中间产物：二进制已复制进 dist，build/typephp 是生成的 C++/目标文件缓存。
 # --embed 模式保留 cache/（vendor opcode 缓存，重建一次要几分钟到十几分钟）；

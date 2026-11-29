@@ -253,6 +253,17 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
 - 两个东西必须留在包外：`.env`（敏感配置）、`php.ini`（`swoole.use_shortname=Off` 是 `PHP_INI_SYSTEM`，必须启动前生效，缺它 Hyperf 拒绝启动）——所以“单文件”实际是「二进制 + .env + php.ini」
 - `scan.cache` 在 embed 模式下**不能运行时重建**（AOT 类无源文件，Scanner 无法重扫），只能随包或物化
 - 验证：首启后 config/public/scan.cache 生成、二次启动不重复物化、改 config 后重启保留、非 bundle 构建回归
+
+**本仓库已内置可直接套用的实现**：
+
+- `build-dist.sh` 支持 `--bundle`，资源路径用环境变量覆盖（默认值只是示例）：
+  - `BUNDLE_PUBLIC_PATHS`：`public` 下随包的只读子目录，默认 `public/downloads public/images`
+  - `BUNDLE_EXTRA_PATHS`：额外运行时资源（字体/底图等），默认 `app/Util/Captcha`
+  - `BUNDLE_EXCLUDE_PATHS`：明确排除的路径前缀，默认 `public/attachment`
+- `templates/typephp_main.php`：复制到 `bin/typephp_main.php` 即可（含物化 + 普通/`--embed` 兼容分支）
+- `typephp.yml` 已带 `# __BUNDLE_SOURCES_BEGIN__/END__` 标记区，构建脚本自动清理
+
+套用步骤：① 复制 `build-dist.sh`、`templates/typephp_main.php` → `bin/typephp_main.php`、`typephp.yml`；② 按项目改三个 `BUNDLE_*` 变量；③ `./build-dist.sh --bundle`；④ 首启验证物化与接口。
 ## 三、typephp.yml 组织规则
 
 - **config/ 永远 ignore + 随包分发**：官方明确配置不支持编译，运行时 include 动态加载

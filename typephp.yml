@@ -89,6 +89,10 @@ sources:
   - ./vendor/hyperf/di/src/Aop/ProxyTrait.php
 # __PROXY_SOURCES_END__
 
+# ↓ build-dist.sh --bundle 生成/清空，勿手改（单文件分发的资源物化清单）
+# __BUNDLE_SOURCES_BEGIN__
+# __BUNDLE_SOURCES_END__
+
 # composer autoload files（vendor/autoload.php 运行时会 require，编译会重复声明）
 ignore:
   - ./core/Common/Functions.php
