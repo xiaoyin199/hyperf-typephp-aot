@@ -97,12 +97,13 @@ cd /path/to/your-hyperf-project
 |---|---|
 | `tpc`（PATH）或 `$TYPEPHP_SRC/bin/tpc.php`（约定布局：`$TYPEPHP_HOME/swoole-typephp`） | 编译器入口；官方发布包用 PATH 里的 `tpc`，源码安装放约定目录，或用 `TPC_BIN`/`TYPEPHP_SRC` 指定 |
 | `$TYPEPHP_SRC/build/` | 工具链持久构建区：`dist/` 归档、`logs/`、Runtime Layer 与 SDK 中间目录；**不要放 `/tmp`** |
-| `<项目>/build/typephp/` | 编译中间产物（排障用） |
+| `<项目>/build/typephp/` | 编译中间产物；`--embed` 只保留 `cache/`（opcode 缓存，可整目录删，删后下次全量重建慢） |
 | `<项目>/build/$APP_NAME` | 编译出的二进制，名字必须与 `typephp.yml` 的 `output` 一致 |
 | `<项目>/build/dist/` | 最终分发目录（整个拷走即可运行） |
 
 - **版本选择**：跟随 PATH 中的 `php`（取其 major.minor），切换 PHP 版本（`changephp` / `update-alternatives` / `phpenv`）后直接执行即可，无需改脚本。
 - **模板位置**：`build-dist.sh` 与 `typephp.yml` 放在项目根目录（与 `composer.json` 同级）。
+- **`build/` 正常只有两项**：`dist/` + `typephp/cache/`。日志、旧缓存备份等均为人工产物，可随时删；`cache/` 删了只影响下次编译耗时，不影响产物。
 
 ### 能不能直接拷到别的 Linux 服务器？
 
