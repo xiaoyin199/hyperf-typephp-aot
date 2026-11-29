@@ -110,8 +110,29 @@ PHP_HOME=/opt/php85 PHPX_HOME=/opt/phpx85 PHPX_CC=/opt/typephp-g++ \
 php /path/to/swoole-typephp/bin/tpc.php project.yml
 ```
 
-注意：函数只对交互式 shell 生效，`[[ ]]` 需 zsh/bash；`build-dist.sh` 不依赖它，内部按
-`PHP_BIN` 做同样的版本探测。
+注意：函数只对交互式 shell 生效，`[[ ]]` 需 zsh/bash；`build-dist.sh` 内部按 `PHP_BIN`
+做同样的版本探测。
+
+如果希望构建脚本/CI 复用这个封装，把它落成 PATH 里的可执行命令（如 `~/.local/bin/typephp`，
+内容同上面的函数，`exec tpc.php "$@"`）。`build-dist.sh` 的编译器定位顺序是：
+
+`TPC_BIN` > `TPC_WRAPPER` > PATH 中的 `typephp` > PATH 中的 `tpc` > `~/www/typephp/swoole-typephp/bin/tpc.php`
+
+```bash
+cat > ~/.local/bin/typephp <<'EOF'
+#!/usr/bin/env zsh
+set -e
+ver=$(php -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;' 2>/dev/null)
+[[ -d "$HOME/.typephp/php$ver" ]] || { echo "typephp: ~/.typephp/php$ver 未搭建" >&2; exit 1; }
+export PHP_HOME="$HOME/.typephp/php$ver"
+export PHPX_HOME="$HOME/.typephp/phpx$ver"
+export PHPX_CC="$HOME/.typephp/bin/g++"
+exec "$HOME/www/typephp/swoole-typephp/bin/tpc.php" "$@"
+EOF
+chmod +x ~/.local/bin/typephp
+```
+
+之后 `./build-dist.sh --bundle` 零参数即可，输出会显示 `使用 PATH 中的 typephp 封装`。
 
 ## 一、代码红线（Zend 合法但 TypePHP 拒绝或语义不一致）
 

@@ -97,9 +97,16 @@ PHP_VER=$("$PHP_BIN" -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;')
 export PHP_HOME="${PHP_HOME:-$TYPEPHP_HOME/php$PHP_VER}"
 export PHPX_HOME="${PHPX_HOME:-$TYPEPHP_HOME/phpx$PHP_VER}"
 export PHPX_CC="${PHPX_CC:-$TYPEPHP_HOME/bin/g++}"
-# 编译器定位：显式 TPC_BIN > PATH 中的 tpc > 常见源码安装位置
+# 编译器定位：显式 TPC_BIN > TPC_WRAPPER > PATH 中的 typephp > PATH 中的 tpc > 常见源码安装位置
+# 注意：shell 函数（.zshrc 里的 typephp）在非交互 bash 中不可见，需要落成 PATH 里的可执行脚本。
 if [ -z "${TPC_BIN:-}" ]; then
-    if command -v tpc >/dev/null 2>&1; then
+    if [ -n "${TPC_WRAPPER:-}" ]; then
+        TPC_BIN="$TPC_WRAPPER"
+        echo "==> 使用 TPC_WRAPPER：$TPC_BIN"
+    elif command -v typephp >/dev/null 2>&1; then
+        TPC_BIN="$(command -v typephp)"
+        echo "==> 使用 PATH 中的 typephp 封装：$TPC_BIN"
+    elif command -v tpc >/dev/null 2>&1; then
         TPC_BIN=tpc
     elif [ -x "$HOME/www/typephp/swoole-typephp/bin/tpc.php" ]; then
         TPC_BIN="$HOME/www/typephp/swoole-typephp/bin/tpc.php"
@@ -137,6 +144,10 @@ if [ "$EMBED" = "true" ]; then
         TPC_SRC="$(cd "$(dirname "$TPC_BIN")/.." 2>/dev/null && pwd)/src/Build/EmbeddedOpcodeGenerator.php"
     elif TPC_PATH=$(command -v "$TPC_BIN" 2>/dev/null) && [[ "$TPC_PATH" == *.php ]]; then
         TPC_SRC="$(cd "$(dirname "$TPC_PATH")/.." 2>/dev/null && pwd)/src/Build/EmbeddedOpcodeGenerator.php"
+    fi
+    # 用 typephp/tpc 封装（非 .php 路径）时，从默认源码安装位置找补丁标记
+    if [ ! -f "${TPC_SRC:-}" ] && [ -f "$HOME/www/typephp/swoole-typephp/src/Build/EmbeddedOpcodeGenerator.php" ]; then
+        TPC_SRC="$HOME/www/typephp/swoole-typephp/src/Build/EmbeddedOpcodeGenerator.php"
     fi
     if [ -n "$TPC_SRC" ] && [ -f "$TPC_SRC" ]; then
         if ! grep -q 'TYPEPHP_EMBED_KEEP_INDIRECT_VARS' "$TPC_SRC"; then
