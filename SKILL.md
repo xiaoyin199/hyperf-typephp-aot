@@ -232,7 +232,7 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
 
 ### 2.6 vendor 补丁的 fork / composer 规范
 
-- fork 的默认分支保持上游镜像；补丁单独开分支；在补丁 commit 上打**四段版本 tag**（如 `3.2.3.1`），一个 tag = 一次「上游基线 + 补丁」快照
+- fork 的默认分支（`master`）= 发布线，承载「上游基线 + 补丁」；在补丁 commit 上打**四段版本 tag**（如 `3.2.3.1`），一个 tag = 一次可复现快照，composer 只认 tag
 - `composer.json` 用 `"type": "git"` + `https://github.com/<user>/<repo>.git`
   - 不用本地绝对路径：换机器/CI `composer install` 直接失败
   - 不用 `"type": "vcs"`：GitHub 会走 `api.github.com` 列 tag，受限网络下报 `curl error 92`
@@ -240,7 +240,7 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
 - tag 必须落在依赖约束范围内且为 stable：`~3.2.0` 要求 `>=3.2.0 <3.3.0`，四段 `3.2.3.1` 满足；不要用 `3.2.3-p1`（stability=patch，低于 stable，默认不匹配）
 - 保持 `"minimum-stability": "stable"` + `"prefer-stable": true`，不要为 vendor 补丁放宽全局稳定性
 - **禁止直接改 `vendor/`**：下一次 `composer update/install` 会覆盖。曾因 `#[Inject]` → 构造函数注入的补丁只存在于 vendor，重新 clone 后 AOT 下鉴权全部 500（`call method guard on null`）
-- 升级流程：`git fetch upstream --tags` → 补丁分支 rebase 到新 tag → 打新 tag 并 push → 改 `composer.json` → `composer update <pkg>` → 重新 AOT 编译并验证接口（不能只验证启动）
+- 升级流程：`git fetch upstream --tags` → `master` merge/rebase 新 tag（冲突只在补丁文件）→ 打新 tag 并 push → 改 `composer.json` → `composer update <pkg>` → 重新 AOT 编译并验证接口（不能只验证启动）
 ## 三、typephp.yml 组织规则
 
 - **config/ 永远 ignore + 随包分发**：官方明确配置不支持编译，运行时 include 动态加载
