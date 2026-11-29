@@ -8,7 +8,7 @@
 
 - 一键编译组包：`./build-dist.sh`（参数透传 tpc.php，如 `./build-dist.sh -O3 --lto`），产物 `build/dist/` 拷走 `./start.sh` 即跑
 - 工具链自动跟随当前 php 版本（`~/.typephp/php{ver}` 等，可用环境变量覆盖，详见脚本头部注释）
-- 编译器仓库 `~/www/typephp/swoole-typephp` 在官方 master，无本地补丁
+- 编译器仓库 `<typephp-src>`（约定布局为 `~/.typephp/swoole-typephp`）在官方 master，无本地补丁
 - `swoole/phpx` 需 ≥ 2.6.13（编译器 master 的 trait 元数据特性依赖其运行时函数），用 `-DCMAKE_CXX_FLAGS=-fpermissive` 重建（ondrej 源 PHP 8.4.24 的 php_hash.h 在 C++ 下 void*→char* 不兼容），产物同步到 `~/.typephp/phpx{ver}/`（历史备份：phpx{84,85}.bak-pre2611、phpx{84,85}.bak-pre2613）
 - **双版本工具链要同步重建**（2026-09-04 踩过）：只重建 phpx84 没管 phpx85，切 php 8.5 编译时头文件声明在、`.so` 符号缺失 → 链接报 `undefined reference to typephp_register_trait_metadata`。升级 phpx 后每个在用的 `phpx{ver}` 都要重建
 - 代码需兼容 PHP 8.5：8.5 起 `imagedestroy()` 标记废弃（8.0 起即空操作），已清理（ClickCaptcha、WordFile 共 5 处）
@@ -52,7 +52,7 @@
 - **SDK**：需 `~/.typephp/phpx{ver}/full-static/sdk`（libphp.a 308M + libphpx.a + musl 启动文件 + 全套头文件），84/85 各放有一份。
   当前 SDK 内核是 PHP 8.4.25（swoole-cli v6.2.2 构建），归 84 名下；85 那份是借用，以后出 8.5 版 SDK 单独替换 85 的。
   本机 SDK 为自建：swoole-cli v6.2.2（PHP 8.4.25 内核，musl/alpine 容器）→ `all-library` → `libphp` → `phpx` → `sdk`，
-  源码与缓存包在 `~/www/typephp/swoole-cli/`（`pool/` 是源码包缓存、容器 `swoole-cli-builder` 保留可增量重编，成品备份 `sdk/*.tar.xz` 62M）
+  源码与缓存包在 `<swoole-cli-src>/`（`pool/` 是源码包缓存、容器 `swoole-cli-builder` 保留可增量重编，成品备份 `sdk/*.tar.xz` 62M）
 - **宿主机需装 clang**（gcc 无法 `--target=x86_64-unknown-linux-musl`）
 - **必须带 php.ini**：SDK 内 swoole 6.2.2 的 `use_shortname` 默认 On（动态工具链 6.2.0 默认 Off），
   该配置是 PHP_INI_SYSTEM 运行时改不了。build-dist.sh 已自动生成 `dist/php.ini`（Off）+ start.sh 里 `export PHPRC`
@@ -79,7 +79,7 @@
 | `hyperf/database` → `xiaoyin199/hyperf-database`（`fix/has-attributes-func-get-args`，基于 v3.2.3 backport，composer 以 `dev-... as 3.2.3` 顶替） | hyperf/hyperf#7803 已合并进 master（576e321c），但 split 仓最新 tag v3.2.3 不含修复 | 官方发版 ≥ v3.2.4 后：composer.json 改回 `~3.2.0`、删 fork 仓库条目 |
 | `96qbhy/hyperf-auth` → `xiaoyin199/hyperf-auth`（改 `#[Inject]` 为构造函数注入） | 长期使用 | 无（作者未合并同类改动） |
 
-注意：composer.json 里两个 repositories 目前指向本地路径（`~/www/hyperf-auth`、`~/www/hyperf-database`），因本机到 api.github.com 的 HTTP/2 断流；网络恢复后可改回 https URL（锁文件需重新 update）。
+注意：composer.json 里两个 repositories 目前指向本地路径（`<local>/hyperf-auth`、`<local>/hyperf-database`），因本机到 api.github.com 的 HTTP/2 断流；网络恢复后可改回 https URL（锁文件需重新 update）。
 
 ## ignore 全景（25 个 + 动态代理清单）
 

@@ -15,9 +15,9 @@
 #
 # 前置依赖：
 #   - php cli（Zend，用于引导 Hyperf 生成代理类）+ 项目 .env 可用
-#   - TypePHP 工具链：按当前 php 版本自动选用 $TYPEPHP_HOME/{php{ver},phpx{ver},bin/g++}
-#     （TYPEPHP_HOME 缺省 ~/.typephp）；编译器默认取 PATH 中的 typephp/tpc 命令，
-#     源码安装则用 TPC_BIN 或 TYPEPHP_SRC 指向 swoole-typephp 目录。任意一项都可用
+#   - TypePHP 工具链（约定布局）：$TYPEPHP_HOME/{php{ver},phpx{ver},bin/g++,swoole-typephp}，
+#     TYPEPHP_HOME 缺省 ~/.typephp。遵循约定即可零参数使用；不遵循则用 TYPEPHP_SRC 指向
+#     自己的源码目录，或用 TPC_BIN 直接指定编译器。任意一项都可用
 #     TYPEPHP_HOME/TYPEPHP_SRC/PHP_BIN/PHP_HOME/PHPX_HOME/PHPX_CC/TPC_BIN/TPC_WRAPPER 覆盖
 #   - python3（给 dist 副本打 Hyperf 兼容补丁）
 #   - --embed 额外要求：构建 PHP 带 Zend OPcache（php -m | grep -i opcache），
@@ -93,7 +93,7 @@ if [ "$FULL_STATIC" = "true" ]; then OPT=(--full-static "${ARGS[@]}"); else OPT=
 # 换 php 版本（changephp）后无需改脚本。任意路径可用同名环境变量覆盖。
 PHP_BIN="${PHP_BIN:-php}"
 TYPEPHP_HOME="${TYPEPHP_HOME:-$HOME/.typephp}"
-TYPEPHP_SRC="${TYPEPHP_SRC:-$HOME/www/typephp/swoole-typephp}"
+TYPEPHP_SRC="${TYPEPHP_SRC:-$TYPEPHP_HOME/swoole-typephp}"
 PHP_VER=$("$PHP_BIN" -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;')
 export PHP_HOME="${PHP_HOME:-$TYPEPHP_HOME/php$PHP_VER}"
 export PHPX_HOME="${PHPX_HOME:-$TYPEPHP_HOME/phpx$PHP_VER}"

@@ -95,7 +95,7 @@ cd /path/to/your-hyperf-project
 
 | 路径 | 用途 |
 |---|---|
-| `tpc`（PATH）或 `$TYPEPHP_SRC/bin/tpc.php`（默认 `~/www/typephp/swoole-typephp`） | 编译器入口；官方发布包用 PATH 里的 `tpc`，源码安装用 `TPC_BIN`/`TYPEPHP_SRC` 指定 |
+| `tpc`（PATH）或 `$TYPEPHP_SRC/bin/tpc.php`（约定布局：`$TYPEPHP_HOME/swoole-typephp`） | 编译器入口；官方发布包用 PATH 里的 `tpc`，源码安装放约定目录，或用 `TPC_BIN`/`TYPEPHP_SRC` 指定 |
 | `$TYPEPHP_SRC/build/` | 工具链持久构建区：`dist/` 归档、`logs/`、Runtime Layer 与 SDK 中间目录；**不要放 `/tmp`** |
 | `<项目>/build/typephp/` | 编译中间产物（排障用） |
 | `<项目>/build/$APP_NAME` | 编译出的二进制，名字必须与 `typephp.yml` 的 `output` 一致 |
@@ -126,10 +126,19 @@ cd /path/to/your-hyperf-project
 
 ## 工具链位置与 `typephp` 命令
 
-把工具链按上面的布局放好就行：PHP 本体放 `$TYPEPHP_HOME/php{ver}/`，自己编译的 PHPX 放
-`$TYPEPHP_HOME/phpx{ver}/`（`include/`、`lib/libphpx.so`、`src/`、`thirdparty/`、`full-static/sdk/`），
-编译包装器放 `$TYPEPHP_HOME/bin/g++`（`TYPEPHP_HOME` 默认 `~/.typephp`）。之后落成
-PATH 里的统一入口 `~/.local/bin/typephp`：
+工具链按**约定布局**放好即可零参数使用（`TYPEPHP_HOME` 默认 `~/.typephp`）：
+
+```
+$TYPEPHP_HOME/
+├── php{ver}/            # PHP 前缀
+├── phpx{ver}/           # PHPX 前缀（include/、lib/libphpx.so、src/、thirdparty/、full-static/sdk/）
+├── bin/g++              # 编译器包装器
+└── swoole-typephp/      # 编译器源码（含 bin/tpc.php）
+```
+
+不按这个布局也没关系：用 `TYPEPHP_SRC` 传自己的源码目录，或直接用 `TPC_BIN` 指向任意编译器。
+源码仓库放在别处时，软链 `ln -s /path/to/swoole-typephp $TYPEPHP_HOME/swoole-typephp` 也算遵循布局。
+之后落成 PATH 里的统一入口 `~/.local/bin/typephp`：
 
 ```bash
 mkdir -p ~/.local/bin
@@ -137,8 +146,8 @@ cat > ~/.local/bin/typephp <<'EOF'
 #!/usr/bin/env zsh
 # 统一入口：跟随当前 php 版本自动选用工具链；所有路径均可用环境变量覆盖。
 set -e
-: "${TYPEPHP_HOME:=$HOME/.typephp}"                   # 工具链根目录
-: "${TYPEPHP_SRC:=$HOME/www/typephp/swoole-typephp}"  # 编译器源码目录（含 bin/tpc.php）
+: "${TYPEPHP_HOME:=$HOME/.typephp}"                 # 工具链根目录（约定布局）
+: "${TYPEPHP_SRC:=$TYPEPHP_HOME/swoole-typephp}"     # 编译器源码目录（含 bin/tpc.php）
 ver=$(php -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;' 2>/dev/null)
 [[ -d "$TYPEPHP_HOME/php$ver" ]] || {
   echo "typephp: $TYPEPHP_HOME/php$ver 未搭建（用 TYPEPHP_HOME 覆盖）" >&2; exit 1; }
@@ -154,7 +163,7 @@ chmod +x ~/.local/bin/typephp
 
 1. `php -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;'` 取当前 PATH 里 `php` 的 major.minor（如 `85`）；
 2. 按 `TYPEPHP_HOME` 拼出 `PHP_HOME=$TYPEPHP_HOME/php85`、`PHPX_HOME=$TYPEPHP_HOME/phpx85`、`PHPX_CC=$TYPEPHP_HOME/bin/g++`；
-3. 带着这三个变量执行 `TPC_BIN` 或 `$TYPEPHP_SRC/bin/tpc.php`，参数原样透传。
+3. 带着这三个变量执行 `TPC_BIN` 或 `$TYPEPHP_SRC/bin/tpc.php`（默认 `$TYPEPHP_HOME/swoole-typephp`），参数原样透传。
 
 所以版本完全由“当前 php”决定：`changephp85` 后 `typephp typephp.yml` 走 8.5 工具链，`changephp84` 后走 8.4，
 不需要每次手工导出环境变量。自己编译的 PHP / PHPX 只要放进对应目录，这套命令就能直接用。
