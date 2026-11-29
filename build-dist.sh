@@ -57,7 +57,10 @@ cd "$(dirname "$0")"
 START_TS=$(date +%s)   # 构建耗时统计（结尾输出）
 
 DIST=build/dist
-# 二进制名：必须与 typephp.yml 的 output 一致（可用环境变量覆盖）
+# 二进制名：优先环境变量，其次 typephp.yml 的 name，最后 my_app
+if [ -z "${APP_NAME:-}" ] && [ -f typephp.yml ]; then
+    APP_NAME=$(awk '/^name:[[:space:]]*/{sub(/^name:[[:space:]]*/,""); print; exit}' typephp.yml)
+fi
 APP_NAME="${APP_NAME:-my_app}"
 # 默认全静态编译（--full-static）：二进制内含 PHP 内核（musl 静态链接），
 # 零依赖分发、不再随包复制 typephp-lib。传 --no-full-static 退回动态链接模式
@@ -94,7 +97,17 @@ PHP_VER=$("$PHP_BIN" -r 'echo PHP_MAJOR_VERSION . PHP_MINOR_VERSION;')
 export PHP_HOME="${PHP_HOME:-$TYPEPHP_HOME/php$PHP_VER}"
 export PHPX_HOME="${PHPX_HOME:-$TYPEPHP_HOME/phpx$PHP_VER}"
 export PHPX_CC="${PHPX_CC:-$TYPEPHP_HOME/bin/g++}"
-TPC_BIN="${TPC_BIN:-tpc}"
+# 编译器定位：显式 TPC_BIN > PATH 中的 tpc > 常见源码安装位置
+if [ -z "${TPC_BIN:-}" ]; then
+    if command -v tpc >/dev/null 2>&1; then
+        TPC_BIN=tpc
+    elif [ -x "$HOME/www/typephp/swoole-typephp/bin/tpc.php" ]; then
+        TPC_BIN="$HOME/www/typephp/swoole-typephp/bin/tpc.php"
+        echo "==> PATH 中没有 tpc，自动使用 $TPC_BIN（可用 TPC_BIN 覆盖）"
+    else
+        TPC_BIN=tpc
+    fi
+fi
 for p in "$PHP_HOME" "$PHPX_HOME" "$PHPX_CC"; do
     [ -e "$p" ] || { echo "错误：TypePHP 工具链缺失：$p（当前 php $PHP_VER，可用 PHP_HOME/PHPX_HOME/PHPX_CC/TPC_BIN 覆盖）" >&2; exit 1; }
 done
@@ -719,5 +732,10 @@ rm -rf "build/$APP_NAME" "build/$APP_NAME.rsp"
 
 ELAPSED=$(( $(date +%s) - START_TS ))
 echo "==> 完成：$DIST/ （$(du -sh "$DIST" | cut -f1)），耗时 $((ELAPSED / 60))m$((ELAPSED % 60))s"
-echo '    分发后运行：./start.sh'
-echo '    当前目录直接试运行：./build/dist/start.sh'
+if [ "$BUNDLE" = "true" ]; then
+    echo "    分发产物：$DIST（二进制 + .env + php.ini）"
+    echo "    运行：cd $DIST && ./$APP_NAME start（首启自动物化 config/public/scan.cache）"
+else
+    echo '    分发后运行：./start.sh'
+    echo '    当前目录直接试运行：./build/dist/start.sh'
+fi
