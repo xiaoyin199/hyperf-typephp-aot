@@ -358,7 +358,13 @@ done
 BUILD_YML="$YML"
 cleanup_all() {
     if [ "$EMBED" = "true" ]; then restore_vendor_patch; fi
-    if [ "$BUNDLE" = "true" ]; then clear_bundle_state; fi
+    if [ "$BUNDLE" = "true" ]; then
+        # 恢复开发树的 scan.cache（编译前为嵌入临时清空过 [1]/[2] 映射）
+        if [ -f build/bundle/scan.cache.orig ]; then
+            mv -f build/bundle/scan.cache.orig runtime/container/scan.cache
+        fi
+        clear_bundle_state
+    fi
     return 0
 }
 if [ "$BUNDLE" = "true" ]; then
@@ -394,6 +400,19 @@ if [ "$BUNDLE" = "true" ]; then
         echo '    ],'
         echo '];'
     } > build/bundle/manifest.php
+    # --bundle 时 scan.cache 会被原样嵌入，运行期必须走 SCAN_CACHEABLE=true 直接反序列化
+    # （AOT 类没有源文件/attributes，重扫拿不到注解，还会去扫 vendor 里的 trait 报错）。
+    # 缓存里的 [1] 代理映射、[2] 切面映射是构建机绝对路径，嵌入前清空，编译后还原开发树。
+    if [ -f runtime/container/scan.cache ]; then
+        cp runtime/container/scan.cache build/bundle/scan.cache.orig
+        "$PHP_BIN" -r '
+$f = $argv[1];
+$c = unserialize(file_get_contents($f));
+$c[1] = [];
+$c[2] = [];
+file_put_contents($f, serialize($c));
+' runtime/container/scan.cache
+    fi
 fi
 if [ "$EMBED" = "true" ]; then
     # embedded-files 让 TypePHP 把普通文件原样归档、把未 AOT 的 PHP 编译成 opcode，
@@ -523,18 +542,6 @@ fi
 # composer.lock/json 不是装饰文件：Hyperf\Support\Composer 启动时会读 lock 的 extra
 # 来加载 ConfigProvider，缺任一都会直接启动失败。
 cp .env composer.json composer.lock "$DIST/"
-# dist 默认守护模式运行（Swoole 自带 daemonize，无需 nohup）；改端口编辑 dist/.env 的 HTTP_PORT。
-# SERVER_DAEMONIZE 同时被 start.sh 和 config/autoload/server.php 读取：
-#   true  = 后台守护，./start.sh 启动后立即返回；
-#   false = 前台运行，Ctrl+C 停止（调试用）。
-# 每次构建重写该行并带上注释，保证部署人员能直接看懂。
-ENV_TMP="$DIST/.env.tmp"
-awk '!/^SERVER_DAEMONIZE=/ && !/^# SERVER_DAEMONIZE:/ && !/^SCAN_CACHEABLE=/' "$DIST/.env" > "$ENV_TMP"
-printf '\n# SERVER_DAEMONIZE: true=后台守护（./start.sh 立即返回）；false=前台（Ctrl+C 停止）\nSERVER_DAEMONIZE=true\n' >> "$ENV_TMP"
-# AOT 类的注解无法在运行时通过反射读取（internal class 没有源文件/attributes），
-# 必须直接反序列化构建期扫描结果，否则 #[ParamFormat]、#[Cacheable] 等 AOP 注解全部失效。
-printf '\n# SCAN_CACHEABLE: AOT 产物必须为 true（依赖随包分发的 runtime/container/scan.cache 里的注解元数据）\nSCAN_CACHEABLE=true\n' >> "$ENV_TMP"
-mv "$ENV_TMP" "$DIST/.env"
 
 # runtime/ 里的日志、pid、proxy 等运行期产物不随包分发；唯独 scan.cache 必须带上：
 # AOT 类是 internal class，运行时反射不到注解，只能靠这份构建期扫描结果还原
@@ -552,6 +559,20 @@ $c[2] = [];
 file_put_contents($f, serialize($c));
 ' "$DIST/runtime/container/scan.cache"
 fi
+
+# dist 默认守护模式运行（Swoole 自带 daemonize，无需 nohup）；改端口编辑 dist/.env 的 HTTP_PORT。
+# SERVER_DAEMONIZE 同时被 start.sh 和 config/autoload/server.php 读取：
+#   true  = 后台守护，./start.sh 启动后立即返回；
+#   false = 前台运行，Ctrl+C 停止（调试用）。
+# 每次构建重写该行并带上注释，保证部署人员能直接看懂。
+# --bundle 分支只有 .env，但同样要写这两项（--embed 尤其不能漏 SCAN_CACHEABLE=true）。
+ENV_TMP="$DIST/.env.tmp"
+awk '!/^SERVER_DAEMONIZE=/ && !/^# SERVER_DAEMONIZE:/ && !/^SCAN_CACHEABLE=/' "$DIST/.env" > "$ENV_TMP"
+printf '\n# SERVER_DAEMONIZE: true=后台守护（./start.sh 立即返回）；false=前台（Ctrl+C 停止）\nSERVER_DAEMONIZE=true\n' >> "$ENV_TMP"
+# AOT 类的注解无法在运行时通过反射读取（internal class 没有源文件/attributes），
+# 必须直接反序列化构建期扫描结果，否则 #[ParamFormat]、#[Cacheable] 等 AOP 注解全部失效。
+printf '\n# SCAN_CACHEABLE: AOT 产物必须为 true（依赖随包分发的 runtime/container/scan.cache 里的注解元数据）\nSCAN_CACHEABLE=true\n' >> "$ENV_TMP"
+mv "$ENV_TMP" "$DIST/.env"
 
 # TypePHP 嵌入式运行时依赖的共享库（换机器部署必须带上；跟随上面探测到的工具链版本）
 # 全静态模式下二进制已自包含，跳过（省 ~100M 包体）

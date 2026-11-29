@@ -206,6 +206,7 @@ git clone https://github.com/xiaoyin199/hyperf-typephp-aot.git ~/.agents/skills/
 - `__DIR__`/`__FILE__` 在编译期固化为开发机绝对路径 → 运行期资源一律 `BASE_PATH` 定位
 - `func_get_args()` 隐式接参、参数重赋值类型变化、给无参方法传参 → 改写或进 ignore
 - `swoole.use_shortname` 是 PHP_INI_SYSTEM（swoole ≥6.2.2 默认变回 On）→ dist 必须带 `php.ini` + `PHPRC`
+- 单文件/嵌入模式：`scan.cache` 要在嵌入前清空 [1]/[2]，dist `.env` 必须 `SCAN_CACHEABLE=true`，否则启动重扫会报 `Class ... Trait not exist`
 - 分发验收必须**空容器实测**（alpine + 挂载 dist）——宿主机自测发现不了路径固化类问题
 
 ## 适用版本

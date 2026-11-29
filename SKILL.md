@@ -205,6 +205,7 @@ AOT 类是预声明的 internal class，Hyperf 运行时生成的代理文件永
 - 构建期 `php bin/hyperf.php list` 生成的 `runtime/container/scan.cache` **随包分发**到 `dist/runtime/container/scan.cache`
 - dist 的 `.env` 设 `SCAN_CACHEABLE=true`（`config/config.php` 的 `scan_cacheable` 读它），启动时直接反序列化注解收集器
 - 缓存里的 [1] 代理文件映射、[2] 切面代理映射含构建机绝对路径，分发前清空（AOT 类启动即已声明，不会走 autoload）
+- **`--bundle`/`--embed` 也必须做这两步**：scan.cache 在**嵌入前**清空 [1]/[2]，dist 的 `.env` 最后统一写 `SCAN_CACHEABLE=true`。漏掉的症状：启动走重扫路径（扫描集含 `vendor/hyperf/di/src`），trait 不在 AOT 类表 → `Class Hyperf\Di\Aop\PropertyHandlerTrait not exist`，且注解仍是残缺的。`build-dist.sh` 已处理（bundle 时临时改开发树缓存、编译后还原）
 - **scan.cache 中带注解、启动时会被实例化的类必须存在于 dist**：`ignore` 清单文件全部随包复制，不能因为"生产用不到"省略（如带 `#[Command]` 的脚手架命令，缺文件会让启动报 `Class not found`）
 - **不要把它当普通缓存删掉验证**：删后确实会自动重建，但 AOT 类 `getAttributes()` 为空，重建出来的是缺注解的残缺缓存；表现为 `#[ParamFormat]` 不校验、`#[Cacheable]` 不缓存、接口直接 500，而不是启动报错。源码（Zend）模式下才是"删了重扫即可"
 
