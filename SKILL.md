@@ -354,6 +354,7 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
 - **间接变量（typephp issue #200）已由官方修复**：`EmbeddedOpcodeGenerator` 旧实现把所有内置函数写进 `disable_functions`，OPcache 优化器因此无法把 `compact()/extract()/get_defined_vars()/func_get_args()` 标记为 `ZEND_FUNC_INDIRECT_VAR_ACCESS`，对应 CV 被当死变量消除；运行时 `compact()` 读到空符号表，报 `Undefined variable`（Hyperf 登录链路 `vendor/hyperf/database/src/Query/Builder.php:734` 必现）。
   - **官方结论（2026-11-30）**：PR 已关闭，由「原生 opcode 编译 + 缓存失效修复」统一解决（commit `e5fd0b38`，随后合入 master）。**本项目只走这一条路径：升级工具链，不维护任何本地补丁。**
   - 前置校验：`build-dist.sh --embed` 会检查工具链是否含 `src/Build/EmbeddedOpcodeCompiler.php`（官方修复的入口），缺失直接报错退出；非源码安装无法探测，由工具链版本保证。
+  - embed SAPI 的 OPcache 是静态编入的：官方实现仍把 `zend_extension=opcache` 写进编译 INI，只会产生启动告警，且告警进 stdout 会触发 `Build PHP version changed`；同时 embed SAPI 默认把错误打到 stdout，官方“无法编译的 vendor 文件自动跳过”依赖 stderr。`build-dist.sh` 已在编译器专用 scan 目录放置 `display_startup_errors=0 + display_errors=stderr`，无需手工处理。
   - 验收：登录、`project/list`、以及 `compact()`/`func_get_args()` 路径（代理构造函数/模板转发）实测通过，确认 embedded-files 不再丢 CV。
 
 ## 六、排障技巧

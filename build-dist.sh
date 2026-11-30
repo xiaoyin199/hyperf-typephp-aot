@@ -451,6 +451,15 @@ if [ "$EMBED" = "true" ]; then
     done
     echo '==> 临时应用 Hyperf 兼容补丁到开发树 vendor（编译后还原）'
     patch_vendor_aot vendor
+
+    # embed 的 OPcache 已静态编入二进制，官方 #200 修复仍会把 zend_extension=opcache
+    # 写进编译 INI；该行只会产生 "Failed loading Zend extension" 启动告警，且告警
+    # 进 stdout 会让官方版本校验误判为 "Build PHP version changed"。同时 embed SAPI
+    # 默认把错误打到 stdout，官方“无法编译的 vendor 文件自动跳过”逻辑依赖 stderr。
+    # 因此在编译器专用的空 scan 目录放一份 INI：启动告警关闭、运行期错误走 stderr。
+    SCAN_DIR="build/typephp/cache/opcache/php-ini-scan-empty"
+    mkdir -p "$SCAN_DIR"
+    printf 'display_startup_errors=0\ndisplay_errors=stderr\n' > "$SCAN_DIR/00-suppress-startup.ini"
 fi
 "${TPC_RUN[@]}" "$BUILD_YML" "${OPT[@]}"
 [ "$BUILD_YML" = "$YML" ] || rm -f "$BUILD_YML"
