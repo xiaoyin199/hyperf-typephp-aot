@@ -542,7 +542,7 @@ cp "build/$APP_NAME" "$DIST/$APP_NAME"
 if [ "$BUNDLE" = "true" ]; then
     # 单文件分发：config/public/字体/scan.cache/composer.* 已编入二进制，
     # 由入口首启物化；dist 只留二进制 + .env（敏感配置不编进二进制）。
-    echo '==> --bundle：资源已编入二进制，首启自动物化，dist 仅保留二进制 + .env'
+    echo '==> --bundle：资源已编入二进制，首启自动物化，dist 保留二进制 + .env + php.ini + start.sh'
     cp .env "$DIST/"
 else
 echo '==> 复制 ignore 清单内的文件（保持目录结构）'
@@ -711,12 +711,12 @@ fi
 cat > "$DIST/php.ini" << 'EOF'
 swoole.use_shortname = Off
 EOF
-if [ "$BUNDLE" != "true" ]; then
 
 # 启动脚本：PHPRC 指向 dist 目录读上面的 php.ini；动态版另设 LD_LIBRARY_PATH。
 # 幂等启动：pid 文件存在且进程活着 → 先停再起（即重启）；pid 文件缺失但端口被占
 # （如 dist 被重建删掉 pid 文件）→ 按端口找旧实例 master 停掉后再起；否则直接启动。
 # 后台运行靠 Swoole 自带 daemonize（dist 的 .env 已置 SERVER_DAEMONIZE=true），不用 nohup。
+# --bundle 单文件包同样生成该脚本：只读资源在首次启动时物化，其余行为一致。
 cat > "$DIST/start.sh" << 'EOF'
 #!/usr/bin/env bash
 cd "$(dirname "$0")"
@@ -792,13 +792,20 @@ fi
 #   的流在进程启动早期就绑定启动终端的 fd 副本，Swoole daemonize 只重定向 fd 1/2
 #   影响不到它；不重定向则守护模式下日志照样打到启动终端，终端关闭后还可能写失败。
 # - false（前台）：直接输出到终端，Ctrl+C 停止（exec 让信号直达服务进程）。
-# 值只认字面量 true/false：写成 1 时本脚本按前台处理，而 Hyperf env() 会当成 true，二者会不一致。
-DAEMONIZE=$(sed -n 's/^SERVER_DAEMONIZE=//p' .env 2>/dev/null); DAEMONIZE=${DAEMONIZE:-true}
-if [ "$DAEMONIZE" != "true" ]; then
+# 只有字面量 true 才后台，其余值（false/1/on/拼写错误/缺省）一律前台：默认不脱离终端更安全。
+# 显式 export 保证 Hyperf env() 与脚本判断一致（进程环境变量优先于 .env）。
+DAEMONIZE=$(sed -n 's/^SERVER_DAEMONIZE=//p' .env 2>/dev/null | tail -1)
+if [ "$DAEMONIZE" = "true" ]; then
+  export SERVER_DAEMONIZE=true
+  ./__APP_NAME__ start >> runtime/logs/stdout.log 2>&1
+else
+  if [ -n "$DAEMONIZE" ] && [ "$DAEMONIZE" != "false" ]; then
+    echo "SERVER_DAEMONIZE=$DAEMONIZE 不是 true/false，按前台处理"
+  fi
+  export SERVER_DAEMONIZE=false
   echo "前台模式运行（Ctrl+C 停止）"
   exec ./__APP_NAME__ start
 fi
-./__APP_NAME__ start >> runtime/logs/stdout.log 2>&1
 sleep 1
 if [ -f "$PID_FILE" ] && kill -0 "$(cat $PID_FILE)" 2>/dev/null; then
   echo "已启动（pid $(cat $PID_FILE)），日志：runtime/logs/"
@@ -809,9 +816,6 @@ fi
 EOF
 sed -i "s/__APP_NAME__/$APP_NAME/g" "$DIST/start.sh"
 chmod +x "$DIST/start.sh"
-else
-    echo '==> --bundle：跳过 start.sh（直接运行二进制；php.ini 仍随包，Swoole 短名必须在启动前关闭）'
-fi
 
 # 清理编译中间产物：二进制已复制进 dist，build/typephp 是生成的 C++/目标文件缓存。
 # --embed 模式保留 cache/（vendor opcode 缓存，重建一次要几分钟到十几分钟）；
@@ -826,8 +830,8 @@ rm -rf "build/$APP_NAME" "build/$APP_NAME.rsp"
 ELAPSED=$(( $(date +%s) - START_TS ))
 echo "==> 完成：$DIST/ （$(du -sh "$DIST" | cut -f1)），耗时 $((ELAPSED / 60))m$((ELAPSED % 60))s"
 if [ "$BUNDLE" = "true" ]; then
-    echo "    分发产物：$DIST（二进制 + .env + php.ini）"
-    echo "    运行：cd $DIST && ./$APP_NAME start（首启自动物化 config/public/scan.cache）"
+    echo "    分发产物：$DIST（二进制 + .env + php.ini + start.sh）"
+    echo "    运行：cd $DIST && ./start.sh（首启自动物化 config/public/scan.cache；也可直跑 ./$APP_NAME start）"
 else
     echo '    分发后运行：./start.sh'
     echo '    当前目录直接试运行：./build/dist/start.sh'

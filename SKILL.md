@@ -310,7 +310,7 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
 - 物化时**读用 `__DIR__`**（编译期固化 = 嵌入表 key），**写用运行期 BASE_PATH**；`force` 组版本变化时覆盖，`config` 组只补缺失、不覆盖用户修改；写 `.bundle-version` 做幂等
 - 幂等细节：首启写 `.bundle-version`（= manifest `version`，构建时间 + git 短哈希）。**版本不变时后续启动整段跳过物化**，只重启进程，不会重写 config/public/scan.cache
 - 跳过的副作用：手工删掉已物化的文件不会自动补回；确需重建时删 `.bundle-version`（`force` 覆盖、`config` 只补缺失），或者换新二进制（版本变化）
-- 两个东西必须留在包外：`.env`（敏感配置）、`php.ini`（`swoole.use_shortname=Off` 是 `PHP_INI_SYSTEM`，必须启动前生效，缺它 Hyperf 拒绝启动）——所以“单文件”实际是「二进制 + .env + php.ini」
+- 两个东西必须留在包外：`.env`（敏感配置）、`php.ini`（`swoole.use_shortname=Off` 是 `PHP_INI_SYSTEM`，必须启动前生效，缺它 Hyperf 拒绝启动）——所以“单文件”实际是「二进制 + .env + php.ini + start.sh」
 - `scan.cache` 在 embed 模式下**不能运行时重建**（AOT 类无源文件，Scanner 无法重扫），只能随包或物化
 - 验证：首启后 config/public/scan.cache 生成、二次启动不重复物化、改 config 后重启保留、非 bundle 构建回归
 
@@ -360,7 +360,7 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
 - **public 下的运行期上传目录（如 `attachment/`）不随包**：只建空目录，上传文件是环境数据，带上会体积膨胀并泄漏开发/测试文件
 - dist 不带：`runtime/` 下的日志/pid/proxy/classes.cache（框架运行时自建）、代理接管的原类、已编译源码
 - **例外**：`runtime/container/scan.cache` 必须随包带上（AOT 类运行时反射不到注解，靠它还原 `AnnotationCollector`，见 2.2 节）；dist 里 `SCAN_CACHEABLE=true`
-- dist 的 .env 强制 `SERVER_DAEMONIZE=true`：`--bundle` 没有 start.sh，直接 `./ytrs-api start` 即后台守护、命令 0.x 秒返回；改 `false` 为前台调试（Ctrl+C 停止），重新构建会写回 `true`。启动瞬间 Worker 日志可能仍打到终端（StdoutLogger 持启动终端 fd 副本），不代表前台。端口走 `HTTP_PORT`
+- dist 的 .env 强制 `SERVER_DAEMONIZE=true`；`--bundle` 与 `--embed` 都生成 `start.sh`：`./start.sh` 即后台守护、命令 0.x 秒返回；改 `false` 为前台调试（Ctrl+C 停止），重新构建会写回 `true`。`start.sh` 只认字面量 `true` 为后台，其余值（`1`/`on`/拼写错误/缺省）一律前台并显式 `export SERVER_DAEMONIZE=false`；`config/autoload/server.php` 必须用 `filter_var(..., FILTER_VALIDATE_BOOLEAN)` 严格解析，禁止 `(bool) env(...)`（`false` 拼错会变 true 静默后台化）。启动瞬间 Worker 日志可能仍打到终端（StdoutLogger 持启动终端 fd 副本），不代表前台。端口走 `HTTP_PORT`
 - start.sh 要求：设 `LD_LIBRARY_PATH`；**启动前 shell 层把 stdout/stderr 重定向到 `runtime/logs/stdout.log`**（PHP 层 StdoutLogger 的流在启动早期绑定启动终端的 fd 副本，daemonize 的 fd 1/2 重定向影响不到它，不重定向则守护模式下日志仍打到启动终端、终端关闭后可能写失败）；幂等重启（pid 文件存在且活着 → 先停再起）；**pid 文件缺失但端口被占的兜底**——`lsof -ti:$PORT` 集合中父进程不在集合内的是 master（不能用 PPID=1 判断：WSL/容器孤儿进程被 reparent 到 subreaper），且只认 `comm` 为二进制名的进程防误杀
 - 构建脚本 `rm -rf dist` 前先按旧 pid 停运行中的实例
 
