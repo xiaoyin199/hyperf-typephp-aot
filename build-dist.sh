@@ -136,33 +136,28 @@ if [ -x "$PHP_HOME/bin/php" ]; then
 fi
 echo "==> 工具链：php $PHP_VER，PHP_HOME=$PHP_HOME"
 
-# --embed 的间接变量（compact/extract/get_defined_vars/func_*）问题：上游 issue #200 已关闭，
-# 官方改为“原生 opcode 编译方案 + 缓存失效修复”统一合入 master，不再接受长期补丁。
-# 旧工具链仍可用 patches/typephp-embedded-indirect-vars.patch；这里只做提示，不再阻断构建。
-# 需要强制校验旧补丁时设 REQUIRE_LEGACY_EMBED_PATCH=1。
+# ── --embed 前置条件：typephp 官方 #200 修复 ─────────────────────────
+# issue #200（embedded-files 下 compact/extract/get_defined_vars 丢 CV）已由官方
+# “原生 opcode 编译 + 缓存失效修复”接管（commit e5fd0b38，随后合入 master）。
+# 只支持这一条路径：工具链必须包含该修复，不再维护任何本地补丁。
 if [ "$EMBED" = "true" ]; then
-    TPC_SRC=''
+    TPC_SRC_DIR=''
     if [[ "$TPC_BIN" == *.php ]]; then
-        TPC_SRC="$(cd "$(dirname "$TPC_BIN")/.." 2>/dev/null && pwd)/src/Build/EmbeddedOpcodeGenerator.php"
+        TPC_SRC_DIR="$(cd "$(dirname "$TPC_BIN")/.." 2>/dev/null && pwd)"
     elif TPC_PATH=$(command -v "$TPC_BIN" 2>/dev/null) && [[ "$TPC_PATH" == *.php ]]; then
-        TPC_SRC="$(cd "$(dirname "$TPC_PATH")/.." 2>/dev/null && pwd)/src/Build/EmbeddedOpcodeGenerator.php"
+        TPC_SRC_DIR="$(cd "$(dirname "$TPC_PATH")/.." 2>/dev/null && pwd)"
     fi
-    # 用 typephp/tpc 封装（非 .php 路径）时，从默认源码安装位置找补丁标记
-    if [ ! -f "${TPC_SRC:-}" ] && [ -f "$TYPEPHP_SRC/src/Build/EmbeddedOpcodeGenerator.php" ]; then
-        TPC_SRC="$TYPEPHP_SRC/src/Build/EmbeddedOpcodeGenerator.php"
+    if [ -z "$TPC_SRC_DIR" ] || [ ! -d "$TPC_SRC_DIR/src/Build" ]; then
+        TPC_SRC_DIR="$TYPEPHP_SRC"
     fi
-    if [ -n "$TPC_SRC" ] && [ -f "$TPC_SRC" ]; then
-        if ! grep -q 'TYPEPHP_EMBED_KEEP_INDIRECT_VARS' "$TPC_SRC"; then
-            echo "提示：未检测到旧版 embedded-files CV 补丁 marker（typephp issue #200）。" >&2
-            echo "      官方已改为原生 opcode 编译 + 缓存失效修复统一合入 master；工具链已升级可忽略。" >&2
-            echo "      旧工具链请应用 patches/typephp-embedded-indirect-vars.patch；强制校验设 REQUIRE_LEGACY_EMBED_PATCH=1。" >&2
-            if [ "${REQUIRE_LEGACY_EMBED_PATCH:-0}" = "1" ]; then
-                echo "错误：REQUIRE_LEGACY_EMBED_PATCH=1 且未找到旧补丁 marker。" >&2
-                exit 1
-            fi
+    # 源码可定位时必须含官方修复；非源码安装无法探测，交由工具链版本保证。
+    if [ -d "$TPC_SRC_DIR/src/Build" ]; then
+        if [ ! -f "$TPC_SRC_DIR/src/Build/EmbeddedOpcodeCompiler.php" ]; then
+            echo "错误：当前 typephp 缺少官方 #200 修复（未找到 src/Build/EmbeddedOpcodeCompiler.php）。" >&2
+            echo "      请升级到含该修复的 typephp（commit e5fd0b38 起，合入 master 后随版本发布）。" >&2
+            exit 1
         fi
-    else
-        echo "警告：无法确认 tpc 是否包含 embedded-files CV 补丁（非源码安装），请自行确认。" >&2
+        echo "==> embedded-files：官方原生 opcode 编译（typephp #200 修复已就位）"
     fi
 fi
 

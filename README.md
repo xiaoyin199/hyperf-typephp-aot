@@ -212,7 +212,7 @@ git clone https://github.com/xiaoyin199/hyperf-typephp-aot.git ~/.agents/skills/
 - `func_get_args()` 隐式接参、参数重赋值类型变化、给无参方法传参 → 改写或进 ignore
 - `swoole.use_shortname` 是 PHP_INI_SYSTEM（swoole ≥6.2.2 默认变回 On）→ dist 必须带 `php.ini` + `PHPRC`
 - 单文件/嵌入模式：`scan.cache` 要在嵌入前清空 [1]/[2]，dist `.env` 必须 `SCAN_CACHEABLE=true`，否则启动重扫会报 `Class ... Trait not exist`
-- `embedded-files` 间接变量（typephp#200）：PR 已关闭，官方用“原生 opcode 编译 + 缓存失效修复”统一合入 master；旧工具链才用 `patches/`，构建脚本只提示不阻断
+- `embedded-files` 间接变量（typephp#200）：官方已用“原生 opcode 编译 + 缓存失效修复”解决（`e5fd0b38`）；`--embed` 构建前校验工具链含该修复，无本地补丁
 - 分发验收必须**空容器实测**（alpine + 挂载 dist）——宿主机自测发现不了路径固化类问题
 
 ## 适用版本
