@@ -351,10 +351,12 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
 
 - 编译器侧已支持 `embedded-files`：把 vendor/资源原样归档，未 AOT 的 PHP 生成 OPcache opcode；运行时按**构建期绝对路径**查表（`__DIR__` 编译期常量正好命中），二进制可换目录运行。
 - Hyperf 项目不能“所有文件一个二进制”：`config/autoload` 由 Symfony Finder 遍历目录、验证码底图/字体走 GD `realpath`、`public` 静态资源与 `.env`/上传目录必须真实可写，这些只能留在磁盘。可嵌入的是 `vendor` + 未编译的 `app/core`（保证 Composer classmap 的构建期路径能命中）；嵌入后 dist 不再复制 app/core 的 PHP，只留验证码字体/底图。
-- **上游缺陷与本地补丁（typephp issue #200，2026-11）**：`EmbeddedOpcodeGenerator` 生成 opcode 时把所有内置函数写进 `disable_functions`，OPcache 优化器因此无法把 `compact()/extract()/get_defined_vars()/func_get_args()` 标记为 `ZEND_FUNC_INDIRECT_VAR_ACCESS`，对应 CV 被当死变量消除；运行时 `compact()` 读到空符号表，报 `Undefined variable`。
+- **上游缺陷（typephp issue #200，2026-11）**：`EmbeddedOpcodeGenerator` 生成 opcode 时把所有内置函数写进 `disable_functions`，OPcache 优化器因此无法把 `compact()/extract()/get_defined_vars()/func_get_args()` 标记为 `ZEND_FUNC_INDIRECT_VAR_ACCESS`，对应 CV 被当死变量消除；运行时 `compact()` 读到空符号表，报 `Undefined variable`。
   - 最小复现：`function f(string $v): array { $type = $v; return compact('type'); }` 放进 `embedded-files` → `[]` + 警告；同函数放 `sources` 走 AOT 正常。
   - 项目表现：Hyperf 登录链路 `vendor/hyperf/database/src/Query/Builder.php:734` 必现，接口 500。
-  - 本地补丁：`patches/typephp-embedded-indirect-vars.patch`，把这 7 个函数从编译期 `disable_functions` 排除（它们都没有 frameless handler 元数据，不会重新引入进程相关索引），并加一条 phpunit 断言。应用到 typephp 源码后 `build-dist.sh --embed` 用 marker `TYPEPHP_EMBED_KEEP_INDIRECT_VARS` 自动校验；源码升级后补丁丢失会直接报错。已验证：最小复现、真实登录、`project/list`、拷贝到别的目录 + 新端口启动均正常。
+  - **上游结论（2026-11-30）**：该 PR 已关闭。官方回复按维护方案调整，改由独立的原生 opcode 编译方案 + 缓存失效修复统一解决，并压成一个提交合入 master。**长期方案是升级工具链，不再维护本地补丁。**
+  - 本地补丁仅保留给未含官方修复的旧工具链：`patches/typephp-embedded-indirect-vars.patch`（把 7 个函数从编译期 `disable_functions` 排除）。`build-dist.sh --embed` 找不到 marker `TYPEPHP_EMBED_KEEP_INDIRECT_VARS` 时只提示、不再阻断；需要强制校验旧补丁时设 `REQUIRE_LEGACY_EMBED_PATCH=1`。
+  - 升级到含官方修复的 typephp 后仍需实测：登录、`project/list`、以及 `compact()`/`func_get_args()` 路径（代理构造函数/模板转发），确认 embedded-files 不再丢 CV。
 
 ## 六、排障技巧
 
@@ -378,7 +380,7 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
 | trait 方法覆盖父类继承方法丢失 | ✅ 已修复 | typephp#75 / d39bd7fd | 无需（旧版本见 2.4 节模板） |
 | `class_uses_recursive()` 对 AOT 类返回空 | ✅ 已修复（编译期保留 trait 元数据） | typephp#76 / 59ef0885 | 无需（旧版本见 2.4 节模板） |
 | vendor 符号编译期解析 | ❌ 未支持 | — | 手工拉 sources（第三节） |
-| `embedded-files` 下 `compact/extract/get_defined_vars` 丢 CV | 🩹 本地补丁 | typephp#200 | 打 `patches/typephp-embedded-indirect-vars.patch`；见 5.1 节 |
+| `embedded-files` 下 `compact/extract/get_defined_vars` 丢 CV | 上游已接管 | typephp#200（PR 已关闭） | 升级到含“原生 opcode 编译 + 缓存失效修复”的 typephp；旧版才用 `patches/typephp-embedded-indirect-vars.patch`，见 5.1 节 |
 
 ## 八、预期收益与定位
 

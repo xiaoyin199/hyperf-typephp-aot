@@ -136,9 +136,10 @@ if [ -x "$PHP_HOME/bin/php" ]; then
 fi
 echo "==> 工具链：php $PHP_VER，PHP_HOME=$PHP_HOME"
 
-# --embed 依赖 typephp 本地补丁（上游 issue #200）：编译期不能 disable
-# compact/extract/get_defined_vars/func_*，否则优化器会删掉它们读取的 CV。
-# 源码安装时按 marker 检测；二进制 tpc 无法检查，只给出警告。
+# --embed 的间接变量（compact/extract/get_defined_vars/func_*）问题：上游 issue #200 已关闭，
+# 官方改为“原生 opcode 编译方案 + 缓存失效修复”统一合入 master，不再接受长期补丁。
+# 旧工具链仍可用 patches/typephp-embedded-indirect-vars.patch；这里只做提示，不再阻断构建。
+# 需要强制校验旧补丁时设 REQUIRE_LEGACY_EMBED_PATCH=1。
 if [ "$EMBED" = "true" ]; then
     TPC_SRC=''
     if [[ "$TPC_BIN" == *.php ]]; then
@@ -152,9 +153,13 @@ if [ "$EMBED" = "true" ]; then
     fi
     if [ -n "$TPC_SRC" ] && [ -f "$TPC_SRC" ]; then
         if ! grep -q 'TYPEPHP_EMBED_KEEP_INDIRECT_VARS' "$TPC_SRC"; then
-            echo "错误：当前 typephp 缺少 embedded-files CV 补丁（上游 issue #200）。" >&2
-            echo "      补丁见本 skill 目录内 patches/typephp-embedded-indirect-vars.patch" >&2
-            exit 1
+            echo "提示：未检测到旧版 embedded-files CV 补丁 marker（typephp issue #200）。" >&2
+            echo "      官方已改为原生 opcode 编译 + 缓存失效修复统一合入 master；工具链已升级可忽略。" >&2
+            echo "      旧工具链请应用 patches/typephp-embedded-indirect-vars.patch；强制校验设 REQUIRE_LEGACY_EMBED_PATCH=1。" >&2
+            if [ "${REQUIRE_LEGACY_EMBED_PATCH:-0}" = "1" ]; then
+                echo "错误：REQUIRE_LEGACY_EMBED_PATCH=1 且未找到旧补丁 marker。" >&2
+                exit 1
+            fi
         fi
     else
         echo "警告：无法确认 tpc 是否包含 embedded-files CV 补丁（非源码安装），请自行确认。" >&2
