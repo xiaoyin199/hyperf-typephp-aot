@@ -724,6 +724,20 @@ export PHPRC="$PWD"
 export LD_LIBRARY_PATH="$PWD/typephp-lib:${LD_LIBRARY_PATH:-}"
 mkdir -p runtime/logs
 
+# stdout.log 是 shell 重定向的裸文件，不会自动轮转。只在「确认没有实例在写」的
+# 守护启动路径调用：stop/status/已在运行 时若 mv，运行中的进程 fd 会继续写 .1，反而失去轮转意义。
+rotate_stdout_log() {
+  local log=runtime/logs/stdout.log
+  local max_mb=${STDOUT_LOG_MAX_MB:-128}
+  [ -f "$log" ] || return 0
+  local size
+  size=$(stat -c%s "$log" 2>/dev/null || echo 0)
+  if [ "$size" -gt $((max_mb * 1024 * 1024)) ]; then
+    mv -f "$log" "$log.1" 2>/dev/null || true
+    echo "stdout.log 超过 ${max_mb}MB，已滚动为 stdout.log.1"
+  fi
+}
+
 PID_FILE=runtime/hyperf.pid
 APP=__APP_NAME__
 SELF="$PWD/$APP"
@@ -848,6 +862,7 @@ start_service() {
   daemonize=$(sed -n 's/^SERVER_DAEMONIZE=//p' .env 2>/dev/null | tail -1)
   if [ "$daemonize" = "true" ]; then
     export SERVER_DAEMONIZE=true
+    rotate_stdout_log
     ./$APP start >> runtime/logs/stdout.log 2>&1
     sleep 1
     if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
