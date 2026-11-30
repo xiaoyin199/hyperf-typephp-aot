@@ -308,8 +308,8 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
 - 构建脚本生成 `build/bundle/manifest.php`（`version` + `force`/`config` 两组相对路径），把它和 `config`、`public` 只读子目录、字体、`runtime/container/scan.cache`、`composer.json/lock` 一起列进 `embedded-files`
 - 入口判断 `is_file(__DIR__ . '/../build/bundle/manifest.php')`：命中才物化，普通构建/`--embed` 构建行为不变（manifest 构建后删除，磁盘上不存在）
 - 物化时**读用 `__DIR__`**（编译期固化 = 嵌入表 key），**写用运行期 BASE_PATH**；`force` 组版本变化时覆盖，`config` 组只补缺失、不覆盖用户修改；写 `.bundle-version` 做幂等
-- 幂等细节：首启写 `.bundle-version`（= manifest `version`，构建时间 + git 短哈希）。**版本不变时后续启动整段跳过物化**，只重启进程，不会重写 config/public/scan.cache
-- 跳过的副作用：手工删掉已物化的文件不会自动补回；确需重建时删 `.bundle-version`（`force` 覆盖、`config` 只补缺失），或者换新二进制（版本变化）
+- 幂等 + 自愈：首启写 `.bundle-version`（= manifest `version`，构建时间 + git 短哈希）。后续启动**先按清单校验文件是否齐全**：版本不变且文件齐全才跳过复制；任一文件缺失（误删/移动/只拷了部分目录）自动从二进制补回，`force` 覆盖、`config` 只补缺失，并提示“检测到运行资源缺失 N 个，正在恢复”。标记缺失但文件齐全时只补写标记，不覆盖任何文件
+- 升级二进制（版本变化）自动刷新只读资源；无需手工删 `.bundle-version`。恢复失败（目录不可写）会列出失败路径并退出 1，不再抛底层缺文件异常
 - 两个东西必须留在包外：`.env`（敏感配置）、`php.ini`（`swoole.use_shortname=Off` 是 `PHP_INI_SYSTEM`，必须启动前生效，缺它 Hyperf 拒绝启动）——所以“单文件”实际是「二进制 + .env + php.ini + start.sh」
 - `scan.cache` 在 embed 模式下**不能运行时重建**（AOT 类无源文件，Scanner 无法重扫），只能随包或物化
 - 验证：首启后 config/public/scan.cache 生成、二次启动不重复物化、改 config 后重启保留、非 bundle 构建回归

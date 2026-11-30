@@ -46,7 +46,7 @@ cd /path/to/your-hyperf-project
 
 # --bundle 单文件产物同样带 start.sh；由 .env 的 SERVER_DAEMONIZE 控制前后台
 # 首启会物化 config/public/字体/scan.cache 并写 .bundle-version；
-# 之后版本不变时启动只重启进程，不再重复生成
+# 之后版本不变且文件齐全时只重启进程；文件被误删会自动从二进制补回
 cd build/dist && ./start.sh start
 ```
 

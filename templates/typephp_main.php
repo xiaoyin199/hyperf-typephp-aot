@@ -42,8 +42,26 @@ function main(int $argc, array $argv): void
         $marker = $basePath . '/.bundle-version';
         $version = (string) ($bundle['version'] ?? '');
         $current = is_file($marker) ? trim((string) file_get_contents($marker)) : '';
-        if ($version !== '' && $current !== $version) {
+
+        // 物化完整性校验：任一清单文件缺失（被误删/移动/只拷了部分目录）都必须补，
+        // 不能只看 .bundle-version——否则标记命中但文件没了，启动会报缺文件。
+        $missing = [];
+        foreach (['force', 'config'] as $group) {
+            foreach (($bundle[$group] ?? []) as $rel) {
+                if (! is_file($basePath . '/' . $rel)) {
+                    $missing[] = $rel;
+                }
+            }
+        }
+        $versionChanged = $version !== '' && $current !== '' && $current !== $version;
+        if ($versionChanged || $missing !== []) {
+            if ($missing !== []) {
+                echo '检测到运行资源缺失 ' . count($missing) . ' 个，正在从二进制恢复...' . PHP_EOL;
+            } else {
+                echo "检测到新版本 {$version}，更新运行资源..." . PHP_EOL;
+            }
             // force：只读资源，版本变化时覆盖；config：用户可改，已存在则保留
+            $failed = [];
             foreach (['force' => true, 'config' => false] as $group => $overwrite) {
                 foreach (($bundle[$group] ?? []) as $rel) {
                     $dst = $basePath . '/' . $rel;
@@ -55,18 +73,33 @@ function main(int $argc, array $argv): void
                         continue;
                     }
                     $dir = dirname($dst);
-                    if (! is_dir($dir)) {
-                        mkdir($dir, 0755, true);
+                    if (! is_dir($dir) && ! mkdir($dir, 0755, true) && ! is_dir($dir)) {
+                        $failed[] = $dst . '（无法创建目录）';
+                        continue;
                     }
-                    file_put_contents($dst, file_get_contents($src));
+                    $content = file_get_contents($src);
+                    if ($content === false || file_put_contents($dst, $content) === false) {
+                        $failed[] = $dst . '（写入失败）';
+                    }
                 }
             }
+            if ($failed !== []) {
+                echo '恢复运行资源失败，请检查目录写权限：' . PHP_EOL
+                    . ' - ' . implode(PHP_EOL . ' - ', $failed) . PHP_EOL;
+                exit(1);
+            }
+            if (file_put_contents($marker, $version) === false) {
+                echo "警告：无法写入 {$marker}，下次启动会重新校验运行资源" . PHP_EOL;
+            }
+        } elseif ($version !== '' && $current !== $version) {
+            // 标记缺失但清单文件齐全（如手工删了标记）：直接认领，不覆盖任何文件
             file_put_contents($marker, $version);
         }
         foreach (['runtime/logs', 'runtime/container', 'public/attachment'] as $dir) {
             $path = $basePath . '/' . $dir;
-            if (! is_dir($path)) {
-                mkdir($path, 0755, true);
+            if (! is_dir($path) && ! mkdir($path, 0755, true) && ! is_dir($path)) {
+                echo "启动失败：无法创建目录 {$path}，请检查写权限" . PHP_EOL;
+                exit(1);
             }
         }
     }
