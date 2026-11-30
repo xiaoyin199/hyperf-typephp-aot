@@ -11,6 +11,7 @@
 #   ./build-dist.sh --embed          # 把 vendor/app/core 嵌入二进制（dist 不再带 vendor）
 #   ./build-dist.sh --bundle         # 单文件分发：config/public/字体/scan.cache 也嵌入，
 #                                    # 首次启动自动物化到 exe 同级目录（隐含 --embed）
+#   ./build-dist.sh --aot-check      # 只跑项目编译规范闸门（CI/提交前），不编译
 #   除 --no-full-static / --embed 外，所有参数原样透传给 tpc.php
 #
 # 前置依赖：
@@ -27,6 +28,7 @@
 #     （SDK 构建/获取见 typephp-hyperf-notes.md「全静态编译」一节）
 #
 # 执行流程（每步出错即中止）：
+#   0. AOT 规范闸门：扫描 app/core/bin/aot 的禁用写法（见 SKILL.md 第一节）
 #   1. php bin/hyperf.php list  生成 Hyperf 代理类（runtime/container/proxy/）
 #   2. 扫描 app/core 下含 #[Inject] 的类，原地重写 typephp.yml 的
 #      # __PROXY_SOURCES_BEGIN/END__ 与 # __PROXY_IGNORE_BEGIN/END__ 标记区
@@ -69,6 +71,7 @@ APP_NAME="${APP_NAME:-my_app}"
 FULL_STATIC=true
 EMBED=false
 BUNDLE=false
+AOT_CHECK_ONLY=false
 # --bundle 资源清单（按项目改，空格分隔；目录递归）：
 #   BUNDLE_EXTRA_PATHS   额外运行时资源（字体/底图等；通常已在 ./app 里，无需重复）
 #   BUNDLE_PUBLIC_PATHS  public 下需要随包的只读子目录（上传目录不要放进来）
@@ -82,11 +85,59 @@ for a in "$@"; do
         --no-full-static) FULL_STATIC=false ;;
         --embed) EMBED=true ;;
         --bundle) BUNDLE=true; EMBED=true ;;
+        --aot-check) AOT_CHECK_ONLY=true ;;
         *) ARGS+=("$a") ;;
     esac
 done
 [ ${#ARGS[@]} -eq 0 ] && ARGS=(-O2)
 if [ "$FULL_STATIC" = "true" ]; then OPT=(--full-static "${ARGS[@]}"); else OPT=("${ARGS[@]}"); fi
+
+# ── 项目编译规范闸门（TypePHP 官方约束）──────────────────────────────
+# 上游 TypePHP 是唯一标准：项目代码适配编译器，不改 typephp 源码、不打本地补丁。
+# 这里只固化几条“编译器不会给出友好报错、但会导致编译失败或语义错误”的写法；
+# 命中任意一条直接阻断构建。确需保留的行在行尾加 `// aot-ok` 注释豁免。
+# 单独执行：./build-dist.sh --aot-check
+aot_compat_check() {
+    local roots=() failed=0
+    for d in app core bin aot; do [ -d "$d" ] && roots+=("$d"); done
+    if [ ${#roots[@]} -eq 0 ]; then
+        echo '==> AOT 规范检查：未发现 app/core/bin/aot 目录，跳过'
+        return 0
+    fi
+
+    local rule_pattern rule_desc hits
+    while IFS='|' read -r rule_desc rule_pattern; do
+        [ -z "$rule_pattern" ] && continue
+        hits=$(grep -rnE --include='*.php' "$rule_pattern" "${roots[@]}" 2>/dev/null | grep -v 'aot-ok' || true)
+        if [ -n "$hits" ]; then
+            echo "  ✗ ${rule_desc}" >&2
+            echo "$hits" | sed 's/^/      /' >&2
+            failed=1
+        fi
+    done <<'RULES'
+eval() 被 TypePHP 禁止|eval[[:space:]]*\(
+func_get_args()/func_num_args() 语义与 Zend 不一致，改用显式 ...$args|func_(get|num)_args[[:space:]]*\(
+extract() 被 TypePHP 禁止|extract[[:space:]]*\(
+可变变量 $$ 被 TypePHP 禁止|\$\$[A-Za-z_]
+保留转换方法 toInt/toFloat/toString/toBool/toArray 不允许带参数|function[[:space:]]+(toInt|toFloat|toString|toBool|toArray)[[:space:]]*\([^)]
+Closure::bind/bindTo/call 被 TypePHP 禁止|Closure::bind[[:space:]]*\(|::bindTo[[:space:]]*\(|Closure::call[[:space:]]*\(
+toRef() 仅 TypePHP 可用，双跑项目禁止|->toRef[[:space:]]*\(
+strict_types=0 被 TypePHP 禁止|declare[[:space:]]*\([[:space:]]*strict_types[[:space:]]*=[[:space:]]*0
+数组 null 键会被当成追加，必须显式判断|\$[A-Za-z_][A-Za-z0-9_]*\[[[:space:]]*null[[:space:]]*\]
+RULES
+
+    if [ "$failed" -ne 0 ]; then
+        echo '==> AOT 规范检查未通过：请按上方提示改写（确需保留的行加 // aot-ok 并说明原因）' >&2
+        return 1
+    fi
+    echo "==> AOT 规范检查通过（${roots[*]}）"
+    return 0
+}
+
+aot_compat_check || exit 1
+if [ "$AOT_CHECK_ONLY" = "true" ]; then
+    exit 0
+fi
 
 # ── TypePHP 工具链定位（跟随当前 php 版本，逻辑同 .zshrc 的 typephp()）────
 # 从 php 取版本号（如 84/85），自动选用 ~/.typephp 下对应版本的工具链；

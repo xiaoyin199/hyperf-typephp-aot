@@ -155,6 +155,8 @@ php /path/to/swoole-typephp/bin/tpc.php project.yml
 
 ## 一、代码红线（Zend 合法但 TypePHP 拒绝或语义不一致）
 
+**规范定位（锁定）**：TypePHP 上游实现是唯一标准，本 skill 只负责「让 Hyperf 项目适配编译器并完成编译」，**不修改 typephp 源码、不维护本地补丁**；上游行为变化时升级工具链，再让项目代码跟进。项目开发必须满足本节红线，`build-dist.sh` 在编译前强制执行自动闸门（`./build-dist.sh --aot-check` 可单独跑），命中即阻断构建。
+
 日常写 Hyperf 代码就按这些写；迁移旧项目时先逐条排查。**最准的扫描器是编译器本身**——先跑一次编译，按报错逐条处理，人工 grep 只做补充。
 
 1. **变量类型不可变**：参数声明 `array` 后不能再赋对象。
@@ -167,6 +169,21 @@ php /path/to/swoole-typephp/bin/tpc.php project.yml
 7. **其它官方明确禁止**：`$$` 可变变量、`extract`、`Closure::bind/call/bindTo`、闭包/箭头函数按引用返回、`declare(strict_types=0)`、对未定义变量 isset、`$array[null]` 键（会被当 `$array[]` 追加）。
 8. **自研框架按「文件是否存在」定位类的逻辑**（如魔术方法 `__get` 按约定类名找文件做隐式注入）：`file_exists` 必须改 `class_exists`——AOT 类无磁盘文件。
 9. **引用参数方法（同时要跑 Zend 的项目）**：`Hyperf\Redis\Redis::scan(&$cursor, ...)` 这类扩展方法在 AOT 结果代码里直接传变量会报 `must be passed by reference, value given`。`toRef()` 只在 TypePHP 下有效（Zend 会 `Call to a member function toRef() on null/int`），所以**双跑项目不要用 `toRef()`**：把调用包进 `typephp.yml` ignore 的运行时文件（如 `app/Util/Functions.php::redisScanKeys()`），由 Zend 执行，编译代码只按值传参。
+
+### 1.1 自动闸门（构建强制）
+
+`build-dist.sh` 编译前扫描 `app/ core/ bin/ aot/`，命中以下任意一条直接失败（不进入编译）：
+
+| 规则 | 原因 |
+|---|---|
+| `eval()` / `extract()` / `$$` 可变变量 / `Closure::bind/bindTo/call` | 官方明确禁止 |
+| `func_get_args()` / `func_num_args()` | 官方语义按声明槽位计数，与 Zend 不一致；改显式 `...$args` |
+| `toInt/toFloat/toString/toBool/toArray` 声明带参数 | 官方 not planned，带参数即编译失败；改名实现 |
+| `->toRef()` | 仅 TypePHP 可用，双跑项目在 Zend 下必崩；抽到 ignore 的运行时函数 |
+| `declare(strict_types=0)` | 官方禁止 |
+| `$array[null]` | 会被当成 `$array[]` 追加，语义错误 |
+
+个别行确需保留时，在**该行行尾**加 `// aot-ok` 并在 PR 里说明原因；整文件豁免不允许（避免闸门形同虚设）。
 
 ## 二、框架机制冲突与标准解法
 
@@ -318,7 +335,7 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
 ## 四、现有项目一次性迁移 Checklist
 
 1. **升级工具链**到基线版本，按第零节布局放好（`~/.typephp`、`tpc`）；PHPX 若需自编译，用 `-DCMAKE_CXX_FLAGS=-fpermissive`（ondrej 源 PHP 8.4+ 的 php_hash.h 在 C++ 下 void*→char* 不兼容）
-2. **直接跑一次编译**，编译器报错是最准的扫描器；按报错逐条「改写法」或「进 ignore」
+2. **先跑规范闸门** `./build-dist.sh --aot-check`，再直接跑一次编译（编译器报错是最准的扫描器），按报错逐条「改写法」或「进 ignore」
 3. 按第一节红线人工补扫，重点：参数重赋值类型变化、给无参方法传参、switch 无 break
 4. **配置代理接管**（2.1 节）：生成代理 → 扫描 `#[Inject]` → yml 标记区
 5. **vendor 继承链**：业务类继承的 vendor 符号拉进 sources（Model 链：`vendor/hyperf/database/src/Model/` 等），踩雷整链放弃
