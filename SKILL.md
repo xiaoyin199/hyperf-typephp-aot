@@ -388,25 +388,6 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
   - embed SAPI 的 OPcache 是静态编入的：官方实现仍把 `zend_extension=opcache` 写进编译 INI，只会产生启动告警，且告警进 stdout 会触发 `Build PHP version changed`；同时 embed SAPI 默认把错误打到 stdout，官方“无法编译的 vendor 文件自动跳过”依赖 stderr。`build-dist.sh` 已在编译器专用 scan 目录放置 `display_startup_errors=0 + display_errors=stderr`，无需手工处理。
   - 验收：登录、`project/list`、以及 `compact()`/`func_get_args()` 路径（代理构造函数/模板转发）实测通过，确认 embedded-files 不再丢 CV。
 
-### 5.2 stdout.log 异常风暴（生产必看）
-
-守护模式下 `start.sh` 把 stdout/stderr 重定向到 `runtime/logs/stdout.log`，这是**裸文件**，进程运行时不会自己轮转。以下场景会在几分钟内写出 GB 级日志：
-
-- `Hyperf\AsyncQueue\Driver\Driver::consume()` 的 `catch` 每轮循环把完整异常字符串（含堆栈）写 `StdoutLoggerInterface`。Redis/DNS 连接失败时一轮几十毫秒，`stdout.log` 会秒级暴涨。
-- 定时任务/自定义进程在循环里直接写 stdout 堆栈。
-
-标准防护（三层，缺一不可）：
-
-1. **应用层限流**：把 `StdoutLoggerInterface` 绑定到限流装饰器（相同 `level + message` 窗口内只输出一次 + 单窗口总条数上限），参数进配置文件。**不要直接绑 `NullOutput` 静默**：async-queue 的异常只走 stdout，静默后故障完全不可见。
-2. **启动层滚动**：`start.sh` 模板在启动前检查 `runtime/logs/stdout.log`，超过 `STDOUT_LOG_MAX_MB`（默认 128）就 `mv` 成 `.1`（`build-dist.sh` 已内置）。
-3. **系统层轮转**：生产安装 logrotate（200M / rotate 3 / compress / copytruncate），deploy 脚本用 `--logrotate` 一并写入 `/etc/logrotate.d/`。
-
-运维注意：
-
-- 大日志在服务运行时可直接 `truncate -s 0 runtime/logs/stdout.log`（进程以追加模式持有 fd，截断安全），无需停服。
-- 首次部署的 `.env` 通常不会被发版脚本覆盖（防止覆盖线上配置），换机后必须核对 `APP_ENV`、`REDIS_HOST`、`REDIS_PORT` 等连接项；把开发机地址带上线是最常见的日志风暴根因。
-- 限流只治标，日志里的 `RedisException`/`DNS Lookup resolve failed` 等必须回到依赖服务本身修复。
-
 ## 六、排障技巧
 
 - 运行时错误先看 `dist/runtime/logs/`；AOT 编译函数没有 Zend 行号，告警位置会归到调用点行，别被误导
