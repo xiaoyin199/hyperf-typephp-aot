@@ -324,6 +324,18 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
 - `typephp.yml` 已带 `# __BUNDLE_SOURCES_BEGIN__/END__` 标记区，构建脚本自动清理
 
 套用步骤：① 复制 `build-dist.sh`、`templates/typephp_main.php` → `bin/typephp_main.php`、`typephp.yml`；② 按项目改三个 `BUNDLE_*` 变量；③ `./build-dist.sh --bundle`；④ 首启验证物化与接口。
+
+### 2.8 Symfony Console `DumpCompletionCommand`（换机启动必踩）
+
+- **现象**：编译产物在本机启动正常，换服务器/空容器启动直接 `Uncaught UnexpectedValueException: PHP Request Startup: Failed to open directory`，栈顶在 `symfony/console/Command/DumpCompletionCommand.php::getSupportedShells()`。
+- **原因**：Symfony 7.4 `Application::getDefaultCommands()` 会 `new DumpCompletionCommand()`，其 `configure()` 立即 `new DirectoryIterator(__DIR__.'/../Resources/')`；embedded-files 里的 `__DIR__` 是构建机绝对路径，目标机没有该目录。本机测试正常只是因为构建机路径真实存在——典型的“本机过、换机挂”。
+- **解法（应用层，不改 vendor）**：
+  1. `App\Kernel\Application extends Symfony\Component\Console\Application`，覆写 `getDefaultCommands()`，只返回 `HelpCommand/ListCommand/CompleteCommand`（去掉 dump-completion，分发环境用不到）；
+  2. `App\Kernel\ApplicationFactory extends Hyperf\Framework\ApplicationFactory`，照抄 `__invoke()` 逻辑但 `new App\Kernel\Application()`；
+  3. `config/autoload/dependencies.php` 绑定 `Hyperf\Contract\ApplicationInterface::class => App\Kernel\ApplicationFactory::class`；
+  4. 这两个类放进 `typephp.yml` 的 `ignore` 走 Zend 运行时（AOT 不允许编译“继承 vendor 运行期类”的类，硬塞 `sources` 会编译失败）。
+- **验证**：`mv vendor/symfony/console/Resources{,.bak}` 模拟目标机路径缺失，再启动 dist，应能正常 `start` 且 `list` 不含 `dump-completion`；验证后恢复目录。
+
 ## 三、typephp.yml 组织规则
 
 - **config/ 永远 ignore + 随包分发**：官方明确配置不支持编译，运行时 include 动态加载
