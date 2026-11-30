@@ -307,9 +307,10 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
 
 - 构建脚本生成 `build/bundle/manifest.php`（`version` + `force`/`config` 两组相对路径），把它和 `config`、`public` 只读子目录、字体、`runtime/container/scan.cache`、`composer.json/lock` 一起列进 `embedded-files`
 - 入口判断 `is_file(__DIR__ . '/../build/bundle/manifest.php')`：命中才物化，普通构建/`--embed` 构建行为不变（manifest 构建后删除，磁盘上不存在）
-- 物化时**读用 `__DIR__`**（编译期固化 = 嵌入表 key），**写用运行期 BASE_PATH**；`force` 组版本变化时覆盖，`config` 组只补缺失、不覆盖用户修改；写 `.bundle-version` 做幂等
-- 幂等 + 自愈：首启写 `.bundle-version`（= manifest `version`，构建时间 + git 短哈希）。后续启动**先按清单校验文件是否齐全**：版本不变且文件齐全才跳过复制；任一文件缺失（误删/移动/只拷了部分目录）自动从二进制补回，`force` 覆盖、`config` 只补缺失，并提示“检测到运行资源缺失 N 个，正在恢复”。标记缺失但文件齐全时只补写标记，不覆盖任何文件
-- 升级二进制（版本变化）自动刷新只读资源；无需手工删 `.bundle-version`。恢复失败（目录不可写）会列出失败路径并退出 1，不再抛底层缺文件异常
+- 物化时**读用 `__DIR__`**（编译期固化 = 嵌入表 key），**写用运行期 BASE_PATH**；`force` 组版本变化时覆盖，`config` 组按 hash 判断是否被本地改过
+- 幂等 + 自愈：`.bundle-version` 存 JSON `{"version": "...", "config": {"相对路径": "sha256"}}`（兼容旧版纯版本字符串）。后续启动**先按清单校验文件是否齐全**：版本不变且文件齐全才跳过复制；任一文件缺失自动从二进制补回，并提示“检测到运行资源缺失 N 个，正在恢复”。标记缺失但文件齐全时只补齐 hash，不覆盖任何文件
+- 升级语义（关键）：版本变化时 `force` 全量覆盖；`config` 逐个比较——local hash 等于记录值（没改过）才覆盖，本地改过的**保留并打印清单**；旧版纯字符串标记没有 hash，升级时先把旧文件备份到 `.bundle-backup/<旧版本>/` 再覆盖（否则“配置只在首次物化”会导致新绑定/新配置永远不生效，本项目就踩过：`dependencies.php` 旧文件让 dump-completion 修复失效）
+- 恢复/备份失败（目录不可写）会列出失败路径并退出 1，不抛底层缺文件异常
 - 两个东西必须留在包外：`.env`（敏感配置）、`php.ini`（`swoole.use_shortname=Off` 是 `PHP_INI_SYSTEM`，必须启动前生效，缺它 Hyperf 拒绝启动）——所以“单文件”实际是「二进制 + .env + php.ini + start.sh」
 - `scan.cache` 在 embed 模式下**不能运行时重建**（AOT 类无源文件，Scanner 无法重扫），只能随包或物化
 - 验证：首启后 config/public/scan.cache 生成、二次启动不重复物化、改 config 后重启保留、非 bundle 构建回归
@@ -335,6 +336,7 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
   3. `config/autoload/dependencies.php` 绑定 `Hyperf\Contract\ApplicationInterface::class => App\Kernel\ApplicationFactory::class`；
   4. 这两个类放进 `typephp.yml` 的 `ignore` 走 Zend 运行时（AOT 不允许编译“继承 vendor 运行期类”的类，硬塞 `sources` 会编译失败）。
 - **验证**：`mv vendor/symfony/console/Resources{,.bak}` 模拟目标机路径缺失，再启动 dist，应能正常 `start` 且 `list` 不含 `dump-completion`；验证后恢复目录。
+- **配套**：该修复依赖 `config/autoload/dependencies.php` 的绑定，所以 2.7 的 config 升级必须可靠；老部署升级后如果仍报同样的错，说明 config 还是旧的——删掉该文件（或整个 `config/`）重启让二进制恢复，或使用新版入口的 legacy 标记自动备份覆盖。
 
 ## 三、typephp.yml 组织规则
 
