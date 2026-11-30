@@ -44,10 +44,10 @@ cd /path/to/your-hyperf-project
 # 4. 产物 build/dist/ 整个目录拷走即可运行
 ./build/dist/start.sh
 
-# --bundle 单文件产物没有 start.sh，直接跑二进制；由 .env 的 SERVER_DAEMONIZE 控制前后台
+# --bundle 单文件产物同样带 start.sh；由 .env 的 SERVER_DAEMONIZE 控制前后台
 # 首启会物化 config/public/字体/scan.cache 并写 .bundle-version；
 # 之后版本不变时启动只重启进程，不再重复生成
-cd build/dist && ./ytrs-api start
+cd build/dist && ./start.sh
 ```
 
 ## 环境与路径规范
