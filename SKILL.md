@@ -361,7 +361,7 @@ grep -rn 'func_get_args\|func_num_args' app core vendor/hyperf/database/src/Mode
 - dist 不带：`runtime/` 下的日志/pid/proxy/classes.cache（框架运行时自建）、代理接管的原类、已编译源码
 - **例外**：`runtime/container/scan.cache` 必须随包带上（AOT 类运行时反射不到注解，靠它还原 `AnnotationCollector`，见 2.2 节）；dist 里 `SCAN_CACHEABLE=true`
 - dist 的 .env 强制 `SERVER_DAEMONIZE=true`；`--bundle` 与 `--embed` 都生成 `start.sh`：`./start.sh` 即后台守护、命令 0.x 秒返回；改 `false` 为前台调试（Ctrl+C 停止），重新构建会写回 `true`。`start.sh` 只认字面量 `true` 为后台，其余值（`1`/`on`/拼写错误/缺省）一律前台并显式 `export SERVER_DAEMONIZE=false`；`config/autoload/server.php` 必须用 `filter_var(..., FILTER_VALIDATE_BOOLEAN)` 严格解析，禁止 `(bool) env(...)`（`false` 拼错会变 true 静默后台化）。启动瞬间 Worker 日志可能仍打到终端（StdoutLogger 持启动终端 fd 副本），不代表前台。端口走 `HTTP_PORT`
-- start.sh 要求：设 `LD_LIBRARY_PATH`；**启动前 shell 层把 stdout/stderr 重定向到 `runtime/logs/stdout.log`**（PHP 层 StdoutLogger 的流在启动早期绑定启动终端的 fd 副本，daemonize 的 fd 1/2 重定向影响不到它，不重定向则守护模式下日志仍打到启动终端、终端关闭后可能写失败）；幂等重启（pid 文件存在且活着 → 先停再起）；**pid 文件缺失但端口被占的兜底**——`lsof -ti:$PORT` 集合中父进程不在集合内的是 master（不能用 PPID=1 判断：WSL/容器孤儿进程被 reparent 到 subreaper），且只认 `comm` 为二进制名的进程防误杀
+- start.sh 要求：设 `LD_LIBRARY_PATH`；**启动前 shell 层把 stdout/stderr 重定向到 `runtime/logs/stdout.log`**（PHP 层 StdoutLogger 的流在启动早期绑定启动终端的 fd 副本，daemonize 的 fd 1/2 重定向影响不到它，不重定向则守护模式下日志仍打到启动终端、终端关闭后可能写失败）；子命令 `start`（已在跑则保持）/ `stop` / `restart`（无参数默认）/ `status`（0=运行中，3=未运行）；**pid 文件缺失但端口被占的兜底**——`lsof -ti:$PORT` 集合中父进程不在集合内的是 master（不能用 PPID=1 判断：WSL/容器孤儿进程被 reparent 到 subreaper），且只认 `comm` 为二进制名的进程防误杀
 - 构建脚本 `rm -rf dist` 前先按旧 pid 停运行中的实例
 
 ### 5.1 `embedded-files`（单文件分发）现状

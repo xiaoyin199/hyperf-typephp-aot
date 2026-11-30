@@ -713,106 +713,189 @@ swoole.use_shortname = Off
 EOF
 
 # 启动脚本：PHPRC 指向 dist 目录读上面的 php.ini；动态版另设 LD_LIBRARY_PATH。
-# 幂等启动：pid 文件存在且进程活着 → 先停再起（即重启）；pid 文件缺失但端口被占
+# 子命令：start（已在跑则保持）/ stop / restart（默认）/ status；pid 文件缺失但端口被占
 # （如 dist 被重建删掉 pid 文件）→ 按端口找旧实例 master 停掉后再起；否则直接启动。
 # 后台运行靠 Swoole 自带 daemonize（dist 的 .env 已置 SERVER_DAEMONIZE=true），不用 nohup。
 # --bundle 单文件包同样生成该脚本：只读资源在首次启动时物化，其余行为一致。
 cat > "$DIST/start.sh" << 'EOF'
 #!/usr/bin/env bash
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 export PHPRC="$PWD"
 export LD_LIBRARY_PATH="$PWD/typephp-lib:${LD_LIBRARY_PATH:-}"
 mkdir -p runtime/logs
 
 PID_FILE=runtime/hyperf.pid
-SELF="$PWD/__APP_NAME__"
+APP=__APP_NAME__
+SELF="$PWD/$APP"
+
+usage() {
+  cat <<'USAGE'
+用法: ./start.sh [start|stop|restart|status]
+
+  start    启动（已在运行则保持不动）
+  stop     停止
+  restart  先停再启动（无参数时默认）
+  status   查看状态（退出码 0=运行中，3=未运行）
+USAGE
+}
+
 # pid 文件可能来自 dist 整体拷贝：必须确认该 pid 的可执行文件就是当前目录的二进制，
 # 否则会把另一个目录里正在运行的同名实例杀掉（并行测试/灰度部署常见）。
 pid_is_self() {
   [ -n "$1" ] || return 1
   [ "$(readlink -f "/proc/$1/exe" 2>/dev/null)" = "$(readlink -f "$SELF" 2>/dev/null)" ]
 }
-if [ -f "$PID_FILE" ]; then
-  OLD_PID=$(cat "$PID_FILE")
-  if kill -0 "$OLD_PID" 2>/dev/null && pid_is_self "$OLD_PID"; then
-    echo "已在运行（pid $OLD_PID），执行重启..."
-    kill "$OLD_PID"
-    for i in $(seq 1 20); do
-      kill -0 "$OLD_PID" 2>/dev/null || break
-      sleep 0.5
-    done
-    if kill -0 "$OLD_PID" 2>/dev/null; then
-      echo "优雅停止超时，强制结束 $OLD_PID"
-      kill -9 "$OLD_PID"; sleep 1
-    fi
-    RESTARTED=1
-  elif kill -0 "$OLD_PID" 2>/dev/null; then
-    echo "pid 文件指向其他目录的实例（pid $OLD_PID），忽略并清理"
-    rm -f "$PID_FILE"
-  fi
-fi
-# pid 文件不存在 / 指向其他实例 / 进程已死时，再按端口兜底找旧实例。
-# 刚重启完自己的实例时跳过：此时端口应已释放，残留 worker 由 Swoole 自己回收。
-if [ "${RESTARTED:-0}" != "1" ] && [ ! -f "$PID_FILE" ]; then
-  # 兜底：pid 文件缺失（如 dist 被整体重建删掉）时按端口找旧实例。
-  # master/manager/worker 都监听同一端口，master 的特征是：它的父进程不在这个
-  # 端口占用者集合里（worker 的父进程是 manager/master，在集合内）。
-  # 不能用 PPID=1 判断——WSL/容器里孤儿进程会被 reparent 到 subreaper（非 1）。
-  # 只认 comm 为 __APP_NAME__ 的进程，防止误杀占用端口的无关程序。
-  PORT=$(sed -n 's/^HTTP_PORT=//p' .env 2>/dev/null); PORT=${PORT:-9501}
+
+running_pid() {
+  local pid
+  [ -f "$PID_FILE" ] || return 1
+  pid=$(cat "$PID_FILE" 2>/dev/null)
+  kill -0 "$pid" 2>/dev/null && pid_is_self "$pid" || return 1
+  echo "$pid"
+}
+
+service_port() {
+  local port
+  port=$(sed -n 's/^HTTP_PORT=//p' .env 2>/dev/null | tail -1)
+  echo "${port:-9501}"
+}
+
+# pid 文件缺失（如 dist 被整体重建删掉）时按端口兜底找旧实例。
+# master/manager/worker 都监听同一端口，master 的特征是：它的父进程不在这个
+# 端口占用者集合里（worker 的父进程是 manager/master，在集合内）。
+# 不能用 PPID=1 判断——WSL/容器里孤儿进程会被 reparent 到 subreaper（非 1）。
+# 只认 comm 为二进制名且 exe 指向当前目录的进程，防止误杀占用端口的无关程序。
+port_orphan_pid() {
+  local port pids p ppid_of
+  port=$(service_port)
   # 只接受纯数字行：精简镜像（如 alpine）的 lsof 不支持 -i 过滤时会输出全量 fd 表，不过滤会误判端口被占
-  PIDS=$(lsof -ti:"$PORT" 2>/dev/null | grep -xE '[0-9]+')
-  ORPHAN_PID=''
-  for p in $PIDS; do
-    PPID_OF=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
-    if ! echo "$PIDS" | grep -qx "$PPID_OF"; then
-      [ "$(ps -o comm= -p "$p" 2>/dev/null)" = "__APP_NAME__" ] && pid_is_self "$p" && ORPHAN_PID=$p
-      break
+  pids=$(lsof -ti:"$port" 2>/dev/null | grep -xE '[0-9]+')
+  [ -n "$pids" ] || return 1
+  for p in $pids; do
+    ppid_of=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+    if ! echo "$pids" | grep -qx "$ppid_of"; then
+      if [ "$(ps -o comm= -p "$p" 2>/dev/null)" = "$APP" ] && pid_is_self "$p"; then
+        echo "$p"
+        return 0
+      fi
+      return 1
     fi
   done
-  if [ -n "$ORPHAN_PID" ]; then
-    echo "端口 $PORT 被旧实例占用（pid $ORPHAN_PID，pid 文件缺失），先停止..."
-    kill "$ORPHAN_PID"
-    for i in $(seq 1 20); do
-      kill -0 "$ORPHAN_PID" 2>/dev/null || break
-      sleep 0.5
-    done
-    if kill -0 "$ORPHAN_PID" 2>/dev/null; then
-      echo "优雅停止超时，强制结束 $ORPHAN_PID"
-      kill -9 "$ORPHAN_PID"; sleep 1
-    fi
-  elif [ -n "$PIDS" ]; then
-    echo "端口 $PORT 被其他实例/程序占用（不是当前目录的 __APP_NAME__），请改端口或手动处理" >&2
-    exit 1
-  fi
-fi
+  return 1
+}
 
-# 按 .env 的 SERVER_DAEMONIZE 决定启动方式（只读 dist/.env，不接受同名 shell 环境变量覆盖）：
-# - true（守护）：stdout/stderr 必须在启动前由 shell 重定向到文件——PHP 层 StdoutLogger
-#   的流在进程启动早期就绑定启动终端的 fd 副本，Swoole daemonize 只重定向 fd 1/2
-#   影响不到它；不重定向则守护模式下日志照样打到启动终端，终端关闭后还可能写失败。
-# - false（前台）：直接输出到终端，Ctrl+C 停止（exec 让信号直达服务进程）。
-# 只有字面量 true 才后台，其余值（false/1/on/拼写错误/缺省）一律前台：默认不脱离终端更安全。
-# 显式 export 保证 Hyperf env() 与脚本判断一致（进程环境变量优先于 .env）。
-DAEMONIZE=$(sed -n 's/^SERVER_DAEMONIZE=//p' .env 2>/dev/null | tail -1)
-if [ "$DAEMONIZE" = "true" ]; then
-  export SERVER_DAEMONIZE=true
-  ./__APP_NAME__ start >> runtime/logs/stdout.log 2>&1
-else
-  if [ -n "$DAEMONIZE" ] && [ "$DAEMONIZE" != "false" ]; then
-    echo "SERVER_DAEMONIZE=$DAEMONIZE 不是 true/false，按前台处理"
+stop_pid() {
+  local pid=$1 i
+  kill "$pid" 2>/dev/null
+  for i in $(seq 1 20); do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.5
+  done
+  echo "优雅停止超时，强制结束 $pid"
+  kill -9 "$pid" 2>/dev/null
+  sleep 1
+  return 0
+}
+
+# 停止当前目录的实例（pid 文件优先，端口兜底）；未运行返回 1。
+stop_service() {
+  local pid
+  if pid=$(running_pid); then
+    echo "停止服务（pid $pid）..."
+    stop_pid "$pid"
+    rm -f "$PID_FILE"
+    return 0
+  fi
+  if [ -f "$PID_FILE" ]; then
+    echo "pid 文件指向已退出的进程，清理"
+    rm -f "$PID_FILE"
+  fi
+  if pid=$(port_orphan_pid); then
+    echo "端口 $(service_port) 被旧实例占用（pid $pid，pid 文件缺失），先停止..."
+    stop_pid "$pid"
+    return 0
+  fi
+  return 1
+}
+
+start_service() {
+  local pid orphan port pids
+  if pid=$(running_pid); then
+    echo "已在运行（pid $pid）"
+    return 0
+  fi
+  rm -f "$PID_FILE"
+  if orphan=$(port_orphan_pid); then
+    echo "端口 $(service_port) 被旧实例占用（pid $orphan，pid 文件缺失），先停止..."
+    stop_pid "$orphan"
+  else
+    port=$(service_port)
+    pids=$(lsof -ti:"$port" 2>/dev/null | grep -xE '[0-9]+')
+    if [ -n "$pids" ]; then
+      echo "端口 $port 被其他程序占用（pid $(echo $pids | tr ' ' ',')），请改端口或手动处理" >&2
+      return 1
+    fi
+  fi
+
+  # 按 .env 的 SERVER_DAEMONIZE 决定启动方式：
+  # - true（守护）：stdout/stderr 必须在启动前由 shell 重定向到文件——PHP 层 StdoutLogger
+  #   的流在进程启动早期就绑定启动终端的 fd 副本，Swoole daemonize 只重定向 fd 1/2
+  #   影响不到它；不重定向则守护模式下日志照样打到启动终端，终端关闭后还可能写失败。
+  # - false（前台）：直接输出到终端，Ctrl+C 停止（exec 让信号直达服务进程）。
+  # 只有字面量 true 才后台，其余值（false/1/on/拼写错误/缺省）一律前台：默认不脱离终端更安全。
+  # 显式 export 保证 Hyperf env() 与脚本判断一致（进程环境变量优先于 .env）。
+  local daemonize
+  daemonize=$(sed -n 's/^SERVER_DAEMONIZE=//p' .env 2>/dev/null | tail -1)
+  if [ "$daemonize" = "true" ]; then
+    export SERVER_DAEMONIZE=true
+    ./$APP start >> runtime/logs/stdout.log 2>&1
+    sleep 1
+    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+      echo "已启动（pid $(cat "$PID_FILE")），日志：runtime/logs/"
+      return 0
+    fi
+    echo "启动失败"
+    return 1
+  fi
+  if [ -n "$daemonize" ] && [ "$daemonize" != "false" ]; then
+    echo "SERVER_DAEMONIZE=$daemonize 不是 true/false，按前台处理"
   fi
   export SERVER_DAEMONIZE=false
   echo "前台模式运行（Ctrl+C 停止）"
-  exec ./__APP_NAME__ start
-fi
-sleep 1
-if [ -f "$PID_FILE" ] && kill -0 "$(cat $PID_FILE)" 2>/dev/null; then
-  echo "已启动（pid $(cat $PID_FILE)），日志：runtime/logs/"
-else
-  echo "启动失败"
-  exit 1
-fi
+  exec ./$APP start
+}
+
+status_service() {
+  local pid port daemonize
+  port=$(service_port)
+  daemonize=$(sed -n 's/^SERVER_DAEMONIZE=//p' .env 2>/dev/null | tail -1)
+  if pid=$(running_pid); then
+    echo "运行中（pid $pid，端口 $port，配置 SERVER_DAEMONIZE=${daemonize:-未设置}）"
+    return 0
+  fi
+  echo "未运行（端口 $port，配置 SERVER_DAEMONIZE=${daemonize:-未设置}）"
+  return 3
+}
+
+ACTION="${1:-restart}"
+case "$ACTION" in
+  start) start_service ;;
+  stop)
+    if ! stop_service; then echo "未运行"; fi
+    ;;
+  restart)
+    if stop_service; then :; fi
+    start_service
+    ;;
+  status) status_service ;;
+  -h|--help|help) usage ;;
+  *)
+    echo "未知参数：$ACTION" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
+exit $?
 EOF
 sed -i "s/__APP_NAME__/$APP_NAME/g" "$DIST/start.sh"
 chmod +x "$DIST/start.sh"
